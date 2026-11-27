@@ -137,6 +137,10 @@ class FaceRecognitionService:
     def _set_state(self, **changes):
         with self._lock:
             self._state.update(changes)
+            profile_id = self._state.get("profile_id")
+            profile = self._profiles.get(profile_id)
+            if self._state.get("status") == "recognized" and profile:
+                self._state["profile_role"] = profile.get("role", "user")
             self._state["profiles"] = self._profile_list()
             snapshot = json.loads(json.dumps(self._state))
         try:
@@ -313,7 +317,13 @@ class FaceRecognitionService:
             except Exception:
                 profile["role"] = previous_role
                 raise
+            updated_profile = {
+                "id": str(profile_id),
+                "name": profile.get("name", ""),
+                "role": profile["role"],
+            }
         self._set_state(message=f"Updated {profile.get('name')} permissions to {role}.")
+        return updated_profile
 
     def current_profile(self, max_age=3.0):
         with self._lock:

@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — 2026-11-27
+
+### Added
+
+- Added Telegram-mediated assistance for inbound Twilio calls, including
+  one-time expiring owner codes and conservative approve, deny, clarify,
+  defer, cancel, and attention responses.
+- Added a dedicated inbound-call model setting and concise, four-round tool
+  handling for Twilio voice calls.
+- Added local audio and transcript archiving through a private voice vault,
+  including Telegram voice-note conversion and 2-minute/1 GB limits.
+- Added a Debug dashboard page with runtime, disk, memory, dependency, vault,
+  transcript, and recent-error diagnostics.
+- Added a short-lived browser terminal using a locally built, network-disabled
+  Podman/Docker container with no capabilities and only the JARVIS workspace
+  mounted.
+- Added Twilio call-status callbacks and live dashboard call-state reporting.
+- Added downloaded-audio playback controls for Telegram and allowlisted inbound
+  Twilio SMS.
+
+### Changed
+
+- Outbound Twilio calls now require a clear reason that is spoken at the start
+  of the call.
+- Telegram settings can now be enabled and restarted from the dashboard.
+- Twilio webhook and dashboard settings now support the inbound-call model,
+  connection-alert number, status callbacks, and caller-assistance state.
+- Remote Telegram and Twilio conversations now use explicit, restricted tool
+  allowlists and remain separate from saved personal conversation history.
+- Dashboard controls now verify loopback origin and restrict diagnostics and
+  terminal operations to the local interface.
+
+### Fixed
+
+- Hardened local recording storage and JSON configuration writes with private
+  permissions, atomic replacements, symlink checks, and size validation.
+- Added stricter validation for remote owner replies so ambiguous or contradictory
+  responses are never treated as approval.
+
 ## v1.2.1 — 2026-11-26
 
 ### Added

@@ -9,6 +9,7 @@ import re
 import stat
 import threading
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +27,8 @@ WEBHOOK_BIND_HOSTS = {
 }
 WEBHOOK_PORT = 8767
 TWILIO_SAY_VOICE = "Polly.Brian"
+VOICE_WAIT_INTERVAL_SECONDS = 10
+VOICE_MAX_WAIT_SECONDS = 180
 
 
 def _phone(value):
@@ -33,10 +36,11 @@ def _phone(value):
 
 
 class TwilioBridge:
-    def __init__(self, config_path, on_message, on_event=None):
+    def __init__(self, config_path, on_message, on_event=None, on_call_end=None):
         self.config_path = config_path
         self.on_message = on_message
         self.on_event = on_event or (lambda _kind, _detail: None)
+        self.on_call_end = on_call_end or (lambda _call_id: None)
         self._lock = threading.RLock()
         self._config = self._load_config()
         self._locations_path = os.path.join(
@@ -45,6 +49,7 @@ class TwilioBridge:
         self._server = None
         self._thread = None
         self._voice_histories = {}
+        self._voice_jobs = {}
         self._message_lock = threading.Lock()
         self._seen_messages = set()
         self._seen_message_order = []
@@ -151,6 +156,9 @@ class TwilioBridge:
         config["auth_token_configured"] = bool(config.get("auth_token"))
         config["auth_token"] = ""
         config["webhook_port"] = WEBHOOK_PORT
+        config["voice_status_callback_url"] = (
+            config["webhook_url"].rstrip("/") + "/twilio/voice/status"
+            if config["webhook_url"] else "")
         return config
 
     def update_settings(self, values):
@@ -267,7 +275,9 @@ class TwilioBridge:
         with self._lock:
             config = dict(self._config)
         endpoint = urllib.parse.urlsplit(handler.path).path
-        if endpoint not in {"/twilio/sms", "/twilio/voice", "/twilio/voice/response"}:
+        if endpoint not in {
+                "/twilio/sms", "/twilio/voice", "/twilio/voice/response",
+                "/twilio/voice/wait", "/twilio/voice/status"}:
             self._respond(handler, 404, "text/plain; charset=utf-8", "Not found.")
             return
         if handler.headers.get_content_type() != "application/x-www-form-urlencoded":
@@ -294,11 +304,35 @@ class TwilioBridge:
                                      handler.headers.get("X-Twilio-Signature", "")):
             self._respond(handler, 403, "text/plain; charset=utf-8", "Forbidden.")
             return
+        if endpoint == "/twilio/voice/status":
+            call_id = fields.get("CallSid", [""])[0]
+            call_status = fields.get("CallStatus", [""])[0].casefold()
+            direction = fields.get("Direction", [""])[0].casefold()
+            if (not re.fullmatch(r"CA[0-9a-fA-F]{32}", call_id)
+                    or call_status not in {
+                        "initiated", "ringing", "answered", "in-progress",
+                        "completed", "busy", "failed", "no-answer", "canceled",
+                    }):
+                self._respond(handler, 400, "text/plain; charset=utf-8", "Invalid status callback.")
+                return
+            if call_status in {"completed", "busy", "failed", "no-answer", "canceled"}:
+                with self._lock:
+                    self._voice_jobs.pop(call_id, None)
+                    self._voice_histories.pop(call_id, None)
+                try:
+                    self.on_call_end(call_id)
+                except Exception as exc:
+                    print(f"[twilio] Call cleanup callback failed: {type(exc).__name__}")
+            self._event(
+                f"Twilio voice call status {call_status} ({direction or 'unknown direction'}).")
+            self._respond(handler, 204, "text/plain; charset=utf-8", "")
+            return
         sender = fields.get("From", [""])[0]
         if not config["enabled"] or not _phone(sender):
             self._respond(handler, 403, "text/plain; charset=utf-8", "Forbidden.")
             return
-        is_voice = endpoint in {"/twilio/voice", "/twilio/voice/response"}
+        is_voice = endpoint in {
+            "/twilio/voice", "/twilio/voice/response", "/twilio/voice/wait"}
         if sender in config["blocked_numbers"]:
             if is_voice:
                 self._event("Rejected a blocked inbound voice call.")
@@ -329,33 +363,97 @@ class TwilioBridge:
                         self._event("Ignored a duplicate inbound SMS webhook.")
                 self._respond(handler, 200, "text/xml; charset=utf-8", "<Response/>")
             elif endpoint == "/twilio/voice" and config["inbound_voice"]:
-                self._event("Received an inbound voice call.")
+                self._event("Inbound voice call connected; greeting the caller.")
                 twiml = self._voice_prompt()
                 self._respond(handler, 200, "text/xml; charset=utf-8", twiml)
             elif endpoint == "/twilio/voice/response" and config["inbound_voice"]:
                 speech = fields.get("SpeechResult", [""])[0].strip()
                 if not speech:
+                    self._event("Inbound voice call is listening for speech.")
                     self._respond(handler, 200, "text/xml; charset=utf-8",
                                    self._voice_prompt("I didn't catch that."))
                     return
                 call_id = fields.get("CallSid", [""])[0]
-                history = self._voice_histories.setdefault(call_id, [])
-                reply = self.on_message(f"{sender}:voice", speech, history)
-                self._voice_histories[call_id] = history[-8:]
-                if len(self._voice_histories) > 100:
-                    self._voice_histories.pop(next(iter(self._voice_histories)))
+                if not call_id:
+                    self._respond(handler, 200, "text/xml; charset=utf-8",
+                                  self._voice_prompt("I couldn't identify this call. Please try again."))
+                    return
+                self._event("Inbound voice call is processing caller speech.")
+                with self._lock:
+                    job = self._voice_jobs.get(call_id)
+                    if not job or job["state"] != "running":
+                        job = {"state": "running", "started_at": time.monotonic()}
+                        self._voice_jobs[call_id] = job
+                        history = list(self._voice_histories.get(call_id, []))
+                        thread = threading.Thread(
+                            target=self._process_voice, args=(
+                                call_id, sender, speech, history, job),
+                            name="jarvis-twilio-voice", daemon=True)
+                        thread.start()
                 self._respond(handler, 200, "text/xml; charset=utf-8",
-                              self._voice_prompt(reply))
-                if fields.get("Confidence", [""])[0]:
+                              self._voice_wait_response(announce=True))
+            elif endpoint == "/twilio/voice/wait" and config["inbound_voice"]:
+                call_id = fields.get("CallSid", [""])[0]
+                timed_out = False
+                with self._lock:
+                    job = self._voice_jobs.get(call_id)
+                    if (job and job["state"] == "running"
+                            and time.monotonic() - job["started_at"]
+                            >= VOICE_MAX_WAIT_SECONDS):
+                        self._voice_jobs.pop(call_id, None)
+                        job = None
+                        self._event(
+                            "Inbound voice call failed because the AI response exceeded the time limit.")
+                        timed_out = True
+                    if job and job["state"] == "running":
+                        response = self._voice_wait_response()
+                    elif job and job["state"] == "done":
+                        self._voice_jobs.pop(call_id, None)
+                        response = self._voice_prompt(job["reply"])
+                    elif job and job["state"] == "failed":
+                        self._voice_jobs.pop(call_id, None)
+                        response = self._voice_prompt(
+                            "I'm sorry, I couldn't finish that response. Please try again.")
+                    elif timed_out:
+                        response = self._voice_prompt(
+                            "I'm sorry, I'm taking longer than usual. Please try again.")
+                    else:
+                        response = self._voice_prompt(
+                            "I'm sorry, I lost track of that response. What can I help you with?")
+                if job and job["state"] == "done":
+                    self._event("Inbound voice call response is speaking.")
                     self._event("Processed an inbound voice turn.")
+                self._respond(handler, 200, "text/xml; charset=utf-8", response)
             else:
                 self._respond(handler, 403, "text/plain; charset=utf-8", "Disabled.")
         except Exception as exc:
             print(f"[twilio] Webhook handling failed: {type(exc).__name__}: {exc}")
-            self._event("Webhook processing failed.")
+            self._event("Inbound voice call failed." if is_voice
+                        else "Webhook processing failed.")
             unavailable = _say("I'm unable to help right now.")
             self._respond(handler, 200, "text/xml; charset=utf-8",
                           f"<Response>{unavailable}<Hangup/></Response>")
+
+    def _process_voice(self, call_id, sender, speech, history, job):
+        try:
+            reply = self.on_message(f"{sender}:voice", speech, history, call_id=call_id)
+            with self._lock:
+                if self._voice_jobs.get(call_id) is job:
+                    self._voice_histories[call_id] = history[-8:]
+                    if len(self._voice_histories) > 100:
+                        self._voice_histories.pop(next(iter(self._voice_histories)))
+                    job.update(state="done", reply=reply)
+        except Exception as exc:
+            print(f"[twilio] Voice response failed: {type(exc).__name__}: {exc}")
+            with self._lock:
+                if self._voice_jobs.get(call_id) is job:
+                    job["state"] = "failed"
+            self._event("Inbound voice call failed.")
+
+    def is_voice_call_active(self, call_id):
+        with self._lock:
+            job = self._voice_jobs.get(call_id)
+            return bool(job and job.get("state") == "running")
 
     def _claim_message(self, message_id):
         with self._message_lock:
@@ -478,6 +576,18 @@ class TwilioBridge:
             "<Hangup/></Response>"
         )
 
+    def _voice_wait_response(self, announce=False):
+        with self._lock:
+            webhook_url = self._config["webhook_url"].rstrip("/")
+        callback = escape(f"{webhook_url}/twilio/voice/wait",
+                          {'"': "&quot;", "'": "&apos;"})
+        message = _say("One moment while I think.") if announce else ""
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?><Response>'
+            f'{message}<Pause length="{VOICE_WAIT_INTERVAL_SECONDS}"/>'
+            f'<Redirect method="POST">{callback}</Redirect></Response>'
+        )
+
     def _valid_signature(self, config, request_path, fields, signature):
         if not signature or not config["auth_token"] or not config["webhook_url"]:
             return False
@@ -500,7 +610,7 @@ class TwilioBridge:
         credentials = base64.b64encode(
             f"{config['account_sid']}:{config['auth_token']}".encode("utf-8")).decode("ascii")
         request = urllib.request.Request(
-            url, data=urllib.parse.urlencode(fields).encode("utf-8"),
+            url, data=urllib.parse.urlencode(fields, doseq=True).encode("utf-8"),
             headers={"Authorization": f"Basic {credentials}",
                      "Content-Type": "application/x-www-form-urlencoded"},
             method="POST",
@@ -556,20 +666,37 @@ class TwilioBridge:
         self._event("Sent an outbound SMS to an allowlisted number.")
         return "Text message sent."
 
-    def place_call(self, recipient, message):
+    def place_call(self, recipient, message, reason=None):
         with self._lock:
             config = dict(self._config)
         if not config["enabled"] or not config["outbound_voice"]:
             raise RuntimeError("Outbound voice calls are disabled in Twilio settings.")
         if recipient not in config["allowed_numbers"] or recipient in config["blocked_numbers"]:
             raise ValueError("That number is not on the Twilio allowlist.")
+        reason = str(reason or "").strip()
+        if not reason or len(reason) > 400:
+            raise ValueError("Call reason must contain 1 to 400 characters.")
         message = str(message or "").strip()
-        if not message or len(message) > 1200:
-            raise ValueError("Call message must contain 1 to 1200 characters.")
-        self._api("Calls.json", {
+        if not message:
+            raise ValueError("Call message must not be empty.")
+        spoken_message = (
+            "Hello, this is JARVIS calling on behalf of the user. "
+            f"The reason for this call is: {reason}. {message}")
+        if len(spoken_message) > 1200:
+            raise ValueError("The reason and call message must total no more than 1200 characters.")
+        fields = {
             "From": config["phone_number"], "To": recipient,
-            "Twiml": f"<Response>{_say(message)}</Response>",
-        })
+            "Twiml": f"<Response>{_say(spoken_message)}</Response>",
+        }
+        if config["webhook_url"]:
+            fields.update({
+                "StatusCallback": (
+                    config["webhook_url"].rstrip("/") + "/twilio/voice/status"),
+                "StatusCallbackMethod": "POST",
+                "StatusCallbackEvent": [
+                    "initiated", "ringing", "answered", "completed"],
+            })
+        self._api("Calls.json", fields)
         self._event("Started an outbound voice call to an allowlisted number.")
         return "Voice call started."
 

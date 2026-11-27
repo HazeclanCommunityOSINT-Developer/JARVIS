@@ -5,8 +5,10 @@ the Python standard library and never exposes shell/admin tools to Telegram.
 """
 import json
 import os
+import re
 import stat
 import threading
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -14,11 +16,112 @@ import urllib.request
 
 MAX_VOICE_FILE_BYTES = 20 * 1024 * 1024
 MAX_VOICE_DURATION_SECONDS = 120
+TOKEN_PATTERN = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
+
+
+def _validated_config(config):
+    if not isinstance(config, dict):
+        raise ValueError("Telegram config must contain a JSON object.")
+    token = config.get("bot_token", "")
+    if not isinstance(token, str):
+        raise ValueError("Telegram bot token must be text.")
+    token = token.strip()
+    if token and not TOKEN_PATTERN.fullmatch(token):
+        raise ValueError("Telegram bot token is malformed.")
+    enabled = config.get("enabled", bool(token))
+    if not isinstance(enabled, bool):
+        raise ValueError("Telegram enabled must be true or false.")
+    if enabled and not token:
+        raise ValueError("Enter a Telegram bot token before enabling Telegram.")
+    allowed_users = config.get("allowed_user_ids", [])
+    if not isinstance(allowed_users, list):
+        raise ValueError("Allowed Telegram user IDs must be a JSON array.")
+    parsed_users = []
+    for user_id in allowed_users:
+        if isinstance(user_id, bool) or not isinstance(user_id, (int, str)):
+            raise ValueError("Allowed Telegram user IDs must be positive numbers.")
+        if isinstance(user_id, str) and not user_id.isdecimal():
+            raise ValueError("Allowed Telegram user IDs must be positive numbers.")
+        parsed_id = int(user_id)
+        if parsed_id <= 0:
+            raise ValueError("Allowed Telegram user IDs must be positive numbers.")
+        parsed_users.append(parsed_id)
+    return {
+        "enabled": enabled,
+        "bot_token": token,
+        "allowed_user_ids": sorted(set(parsed_users)),
+    }
+
+
+def telegram_settings(config_path):
+    try:
+        if os.name == "posix" and os.path.exists(config_path):
+            permissions = stat.S_IMODE(os.stat(config_path).st_mode)
+            if permissions & 0o077:
+                raise RuntimeError("Telegram config is readable by other users; run chmod 600 on it.")
+        with open(config_path, encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read Telegram config: {exc}") from exc
+    try:
+        validated = _validated_config(config)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid Telegram config: {exc}") from exc
+    return {
+        "enabled": validated["enabled"],
+        "allowed_user_ids": validated["allowed_user_ids"],
+        "bot_token_configured": bool(validated["bot_token"]),
+    }
+
+
+def save_telegram_settings(config_path, values):
+    if not isinstance(values, dict) or set(values) != {
+            "enabled", "bot_token", "allowed_user_ids"}:
+        raise ValueError("Telegram settings request must include every supported setting.")
+    try:
+        if os.name == "posix" and os.path.exists(config_path):
+            permissions = stat.S_IMODE(os.stat(config_path).st_mode)
+            if permissions & 0o077:
+                raise RuntimeError("Telegram config is readable by other users; run chmod 600 on it.")
+        with open(config_path, encoding="utf-8") as config_file:
+            existing = json.load(config_file)
+    except FileNotFoundError:
+        existing = {}
+    except RuntimeError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read Telegram config: {exc}") from exc
+    if not isinstance(existing, dict):
+        raise RuntimeError("Telegram config must contain a JSON object.")
+    candidate = dict(values)
+    if not candidate["bot_token"]:
+        candidate["bot_token"] = existing.get("bot_token", "")
+    validated = _validated_config(candidate)
+    directory = os.path.dirname(config_path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".telegram.", suffix=".tmp", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as config_file:
+            json.dump(validated, config_file, indent=2)
+            config_file.flush()
+            os.fsync(config_file.fileno())
+        os.replace(temporary, config_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return {
+        "enabled": validated["enabled"],
+        "allowed_user_ids": validated["allowed_user_ids"],
+        "bot_token_configured": bool(validated["bot_token"]),
+    }
 
 
 class TelegramBotDaemon:
     def __init__(self, token, allowed_user_ids, on_message, on_status=None,
-                 on_event=None, on_voice=None):
+                 on_event=None, on_voice=None, on_owner_reply=None):
         token = str(token or "").strip()
         if not token or ":" not in token:
             raise ValueError("Telegram bot token is missing or malformed.")
@@ -26,6 +129,7 @@ class TelegramBotDaemon:
         self._allowed_users = set(allowed_user_ids)
         self._on_message = on_message
         self._on_voice = on_voice
+        self._on_owner_reply = on_owner_reply
         self._on_status = on_status or (lambda _status: None)
         self._on_event = on_event or (lambda _kind, _detail: None)
         self._stop = threading.Event()
@@ -35,7 +139,7 @@ class TelegramBotDaemon:
 
     @classmethod
     def from_config(cls, config_path, on_message, on_status=None, on_event=None,
-                    on_voice=None):
+                    on_voice=None, on_owner_reply=None):
         try:
             if os.name == "posix" and os.path.exists(config_path):
                 permissions = stat.S_IMODE(os.stat(config_path).st_mode)
@@ -49,31 +153,42 @@ class TelegramBotDaemon:
             raise RuntimeError(f"Could not read Telegram config: {exc}") from exc
         if not isinstance(config, dict):
             raise RuntimeError("Telegram config must contain a JSON object.")
-        allowed_users = config.get("allowed_user_ids", [])
-        if not isinstance(allowed_users, list):
-            raise RuntimeError("allowed_user_ids must be a JSON array of numeric Telegram user IDs.")
-        parsed_users = []
-        for user_id in allowed_users:
-            if isinstance(user_id, bool) or not isinstance(user_id, (int, str)):
-                raise RuntimeError("allowed_user_ids must contain only positive numeric Telegram user IDs.")
-            if isinstance(user_id, str) and not user_id.isdecimal():
-                raise RuntimeError("allowed_user_ids must contain only positive numeric Telegram user IDs.")
-            try:
-                parsed_id = int(user_id)
-            except ValueError as exc:
-                raise RuntimeError("allowed_user_ids must contain only positive numeric Telegram user IDs.") from exc
-            if parsed_id <= 0:
-                raise RuntimeError("allowed_user_ids must contain only positive numeric Telegram user IDs.")
-            parsed_users.append(parsed_id)
         try:
-            return cls(config.get("bot_token"), parsed_users, on_message,
-                       on_status, on_event, on_voice)
+            config = _validated_config(config)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid Telegram config: {exc}") from exc
+        if not config["enabled"]:
+            return None
+        try:
+            return cls(config["bot_token"], config["allowed_user_ids"], on_message,
+                       on_status, on_event, on_voice, on_owner_reply)
         except (TypeError, ValueError) as exc:
             raise RuntimeError(f"Invalid Telegram config: {exc}") from exc
 
     @property
     def status(self):
         return self._status
+
+    @property
+    def is_running(self):
+        return bool(self._thread and self._thread.is_alive())
+
+    @property
+    def is_online(self):
+        return self.is_running and self._status == "online"
+
+    @property
+    def allowed_user_ids(self):
+        return frozenset(self._allowed_users)
+
+    def send_to_users(self, user_ids, text):
+        recipients = set(user_ids)
+        if not recipients or not recipients.issubset(self._allowed_users):
+            raise ValueError("Telegram call assistance may only message explicitly allowed user IDs.")
+        if not self.is_online:
+            raise RuntimeError("Telegram is not online to deliver the caller request.")
+        for user_id in sorted(recipients):
+            self._send_message(user_id, text)
 
     def _set_status(self, value):
         self._status = value
@@ -135,6 +250,10 @@ class TelegramBotDaemon:
     def stop(self):
         self._stop.set()
         self._set_status("stopping")
+
+    def join(self, timeout=None):
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
 
     def _poll(self):
         backoff = 2
@@ -213,8 +332,29 @@ class TelegramBotDaemon:
 
         if isinstance(text, str):
             normalized = text.strip()
+            answer_match = re.fullmatch(
+                r"/answer(?:@\w+)?\s+([A-Fa-f0-9]{8})\s+(.+)",
+                normalized, re.DOTALL)
+            if normalized.lower().startswith("/answer"):
+                if not answer_match:
+                    self._send_message(
+                        chat_id,
+                        "Reply using: /answer CODE approve|deny|clarify|defer|cancel|attention [details]")
+                    return
+                if not self._on_owner_reply:
+                    self._send_message(chat_id, "Caller assistance is unavailable right now.")
+                    return
+                try:
+                    reply = self._on_owner_reply(
+                        user_id, answer_match.group(1).upper(), answer_match.group(2).strip())
+                except Exception as exc:
+                    self._report_error("Caller assistance reply failed", exc)
+                    reply = "I couldn't deliver that response. Please try again."
+                self._send_message(chat_id, reply or "I've got nothing.")
+                self._add_event("Handled a private caller-assistance reply.")
+                return
             if normalized.lower() in {"/start", "/help"}:
-                self._send_message(chat_id, "JARVIS Telegram is connected. Send a message or voice note to chat. Local shell, desktop controls, and administrator commands are disabled here.")
+                self._send_message(chat_id, "JARVIS Telegram is connected. Send a message or voice note to chat. For a live caller request, answer using /answer CODE approve|deny|clarify|defer|cancel|attention [details]. Local shell, desktop controls, and administrator commands are disabled here.")
                 self._add_event("Sent the Telegram help response.")
                 return
             try:
