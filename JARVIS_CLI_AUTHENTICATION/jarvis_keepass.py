@@ -87,7 +87,7 @@ class KeePassXCSecretStore:
             self._connection = self._secretstorage.dbus_init()
             if not self._secretstorage.check_service_availability(self._connection):
                 raise RuntimeError("KeePassXC Secret Service is not available.")
-            self._auth_item()
+            self._auth_item(request_access=True)
         except Exception as exc:
             if self._connection is not None:
                 self._connection.close()
@@ -223,7 +223,7 @@ class KeePassXCSecretStore:
                 or len(value) > MAX_AUTH_RECORD_CHARS):
             raise ValueError("KeePassXC accepts only the bounded JARVIS auth record.")
 
-    def _auth_item(self):
+    def _auth_item(self, *, request_access=False):
         collection = self._get_collection()
         try:
             items = list(collection.search_items({"Uuid": self.entry_uuid}))
@@ -233,8 +233,15 @@ class KeePassXCSecretStore:
             # A database backup preserves entry UUIDs. KeePassXC expands the
             # directory marker in the currently open file, including in copies.
             markers = list(collection.search_items({"Title": DIRECTORY_ENTRY_LABEL}))
-            if (len(markers) != 1 or markers[0].get_label() != DIRECTORY_ENTRY_LABEL
-                    or markers[0].get_secret() != os.fsencode(os.path.dirname(self.database_path))):
+            if len(markers) != 1 or markers[0].get_label() != DIRECTORY_ENTRY_LABEL:
+                raise RuntimeError("The KeePassXC directory marker is missing or ambiguous.")
+            if request_access:
+                # Only interactive startup may trigger a desktop consent prompt.
+                from secretstorage.util import unlock_objects
+                locked = [item.item_path for item in (markers[0], items[0]) if item.is_locked()]
+                if locked and unlock_objects(collection.connection, locked):
+                    raise RuntimeError("KeePassXC access was declined.")
+            if markers[0].get_secret() != os.fsencode(os.path.dirname(self.database_path)):
                 raise RuntimeError(
                     "The KeePassXC directory marker does not identify the configured database.")
             for existing in collection.search_items(AUTH_RECORD_ATTRIBUTES):

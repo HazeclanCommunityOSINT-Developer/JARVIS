@@ -107,6 +107,17 @@ class KeePassXCProviderTests(unittest.TestCase):
             return []
 
         coll.search_items.side_effect = search
+        record.is_locked.return_value = marker.is_locked.return_value = True
+        marker.item_path = "/collection/vault/marker"
+        with patch("secretstorage.util.unlock_objects", return_value=True) as unlock:
+            with self.assertRaisesRegex(RuntimeError, "declined"):
+                self.store._auth_item(request_access=True)
+            unlock.assert_called_once_with(coll.connection, [marker.item_path, record.item_path])
+            marker.get_secret.assert_not_called()
+        with patch("secretstorage.util.unlock_objects", return_value=False) as unlock:
+            self.assertIs(self.store._auth_item(request_access=True), record)
+            self.assertIs(self.store._auth_item(), record)
+            unlock.assert_called_once()
         key = "dashboard.auth.account.v1"
         record.get_secret.return_value = b""
         self.assertIsNone(self.store.get_secret(key))
