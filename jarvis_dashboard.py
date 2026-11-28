@@ -2428,6 +2428,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     return
                 result = None
                 headers = ()
+                local = self.site == "local"
                 protected_auth_paths = {
                     "/api/auth/security/start",
                     "/api/auth/security/current-voice",
@@ -2451,28 +2452,30 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     result = _auth_manager.verify_setup_totp(
                         payload.get("challenge_id"), payload.get("code"))
                 elif path == "/api/auth/login/uid":
-                    result = _auth_manager.begin_login_uid(payload.get("uid"))
+                    result = _auth_manager.begin_login_uid(
+                        payload.get("uid"), local=local,
+                        source=(self.origin, self.client_address[0]))
                 elif path == "/api/auth/login/password":
                     result = _auth_manager.begin_login(
                         payload.get("username"), payload.get("password"),
-                        payload.get("challenge_id"))
+                        payload.get("challenge_id"), local=local)
                 elif path == "/api/auth/login/totp":
                     result = _auth_manager.verify_login_totp(
-                        payload.get("challenge_id"), payload.get("code"))
+                        payload.get("challenge_id"), payload.get("code"), local=local)
                 elif path == "/api/auth/login/resend-voice":
                     result = _auth_manager.send_login_voice_code(
-                        payload.get("challenge_id"))
+                        payload.get("challenge_id"), local=local)
                 elif path == "/api/auth/login/voice":
                     result = _auth_manager.verify_login_voice(
-                        payload.get("challenge_id"), payload.get("code"))
+                        payload.get("challenge_id"), payload.get("code"), local=local)
                 elif path == "/api/auth/security/start":
                     result = _auth_manager.begin_account_change(
                         self._session_token(), payload.get("change_type"),
-                        payload.get("password"), payload.get("factor_code"))
+                        payload.get("password"), payload.get("factor_code"), local=local)
                 elif path == "/api/auth/security/current-voice":
                     result = _auth_manager.verify_account_change_voice(
                         self._session_token(), payload.get("challenge_id"),
-                        payload.get("code"))
+                        payload.get("code"), local=local)
                     if result.get("next") == "authenticator":
                         result["qr_svg"] = self._qr_data_uri(result["otpauth_uri"])
                 elif path == "/api/auth/security/password/complete":
@@ -2482,29 +2485,29 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 elif path == "/api/auth/security/authenticator/complete":
                     result = _auth_manager.complete_authenticator_change(
                         self._session_token(), payload.get("challenge_id"),
-                        payload.get("code"))
+                        payload.get("code"), local=local)
                 elif path == "/api/auth/security/phone/start":
                     result = _auth_manager.begin_phone_rebind(
                         self._session_token(), payload.get("challenge_id"),
-                        payload.get("new_phone"))
+                        payload.get("new_phone"), local=local)
                 elif path == "/api/auth/security/phone/complete":
                     result = _auth_manager.complete_phone_rebind(
                         self._session_token(), payload.get("challenge_id"),
-                        payload.get("code"))
+                        payload.get("code"), local=local)
                 elif path == "/api/auth/recovery/phone/start":
                     result = _auth_manager.begin_phone_recovery(
                         payload.get("username"),
                         payload.get("recovery_code_one"),
                         payload.get("recovery_code_two"),
-                        payload.get("new_phone"), payload.get("new_password"))
+                        payload.get("new_phone"), payload.get("new_password"), local=local)
                 elif path == "/api/auth/recovery/phone/verify":
                     result = _auth_manager.verify_phone_recovery(
-                        payload.get("challenge_id"), payload.get("code"))
+                        payload.get("challenge_id"), payload.get("code"), local=local)
                     if result.get("next") == "authenticator":
                         result["qr_svg"] = self._qr_data_uri(result["otpauth_uri"])
                 elif path == "/api/auth/recovery/phone/complete":
                     result = _auth_manager.complete_phone_recovery(
-                        payload.get("challenge_id"), payload.get("code"))
+                        payload.get("challenge_id"), payload.get("code"), local=local)
                 elif path == "/api/auth/logout":
                     if not self._is_authenticated():
                         self._json_response(401, {"error": "Sign in to use the JARVIS dashboard."})

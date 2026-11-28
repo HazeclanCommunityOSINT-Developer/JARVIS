@@ -2552,7 +2552,9 @@ def unlock_vault_at_startup():
         raise RuntimeError(
             "Set JARVIS_AUTH_KEEPASSXC_DATABASE to the KeePassXC KDBX path.")
     collection_label = os.environ.get("JARVIS_AUTH_KEEPASSXC_COLLECTION")
-    auth_store = KeePassXCSecretStore.open_at_startup(database_path, collection_label)
+    auth_store = KeePassXCSecretStore.open_at_startup(
+        database_path, collection_label,
+        entry_uuid=os.environ.get("JARVIS_AUTH_KEEPASSXC_ENTRY_UUID"))
     migrated = auth_store.migrate_secret_from(JARVIS_VAULT, ACCOUNT_SECRET_NAME)
     JARVIS_AUTH_STORE = auth_store
     print("[auth] KeePassXC Secret Service is active for dashboard auth records.")

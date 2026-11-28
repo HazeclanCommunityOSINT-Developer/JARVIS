@@ -5,6 +5,7 @@ import re
 import shutil
 import stat
 import threading
+import uuid
 
 
 AUTH_RECORD_ATTRIBUTES = {
@@ -12,6 +13,7 @@ AUTH_RECORD_ATTRIBUTES = {
     "record": "dashboard-auth-account-v1",
 }
 AUTH_RECORD_LABEL = "JARVIS Dashboard Authentication"
+DIRECTORY_ENTRY_LABEL = "JARVIS Database Directory"
 MAX_AUTH_RECORD_CHARS = 16_384
 KDBX_SIGNATURES = {
     b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5",  # KDBX 3.x and 4.x
@@ -54,19 +56,25 @@ class KeePassXCSecretStore:
     """
 
     @classmethod
-    def open_at_startup(cls, database_path, collection_label=None):
+    def open_at_startup(cls, database_path, collection_label=None, *, entry_uuid=None):
         """Let the operator unlock or expose the KDBX while startup waits."""
         while True:
             try:
-                return cls(database_path, collection_label)
+                return cls(database_path, collection_label, entry_uuid=entry_uuid)
             except RuntimeError as exc:
                 print(f"[auth] {exc}")
                 choice = input("[auth] Press Enter to check KeePassXC again, or Q to quit: ")
                 if choice.strip().casefold() in {"q", "quit"}:
                     raise RuntimeError("KeePassXC startup cancelled.") from None
 
-    def __init__(self, database_path, collection_label=None):
+    def __init__(self, database_path, collection_label=None, *, entry_uuid=None):
         self.database_path = self._validate_database_path(database_path)
+        try:
+            self.entry_uuid = uuid.UUID(entry_uuid or "").hex
+        except ValueError:
+            raise ValueError(
+                "Set JARVIS_AUTH_KEEPASSXC_ENTRY_UUID to the UUID of the dashboard "
+                "authentication entry in the intended KDBX (see README.md).") from None
         self.collection_label = collection_label
         if collection_label is not None and (
                 not isinstance(collection_label, str) or not collection_label
@@ -79,7 +87,7 @@ class KeePassXCSecretStore:
             self._connection = self._secretstorage.dbus_init()
             if not self._secretstorage.check_service_availability(self._connection):
                 raise RuntimeError("KeePassXC Secret Service is not available.")
-            self._get_collection()
+            self._auth_item()
         except Exception as exc:
             if self._connection is not None:
                 self._connection.close()
@@ -215,48 +223,50 @@ class KeePassXCSecretStore:
                 or len(value) > MAX_AUTH_RECORD_CHARS):
             raise ValueError("KeePassXC accepts only the bounded JARVIS auth record.")
 
-    def _find_item(self, collection):
-        items = list(collection.search_items(AUTH_RECORD_ATTRIBUTES))
-        if len(items) > 1:
-            raise RuntimeError(
-                "The KeePassXC auth group contains duplicate JARVIS auth records.")
-        return items[0] if items else None
+    def _auth_item(self):
+        collection = self._get_collection()
+        try:
+            items = list(collection.search_items({"Uuid": self.entry_uuid}))
+            if (len(items) != 1 or items[0].item_path.rsplit("/", 1)[-1] != self.entry_uuid
+                    or items[0].get_label() != AUTH_RECORD_LABEL):
+                raise RuntimeError("The configured KeePassXC authentication entry is unavailable.")
+            # A database backup preserves entry UUIDs. KeePassXC expands the
+            # directory marker in the currently open file, including in copies.
+            markers = list(collection.search_items({"Title": DIRECTORY_ENTRY_LABEL}))
+            if (len(markers) != 1 or markers[0].get_label() != DIRECTORY_ENTRY_LABEL
+                    or markers[0].get_secret() != os.fsencode(os.path.dirname(self.database_path))):
+                raise RuntimeError(
+                    "The KeePassXC directory marker does not identify the configured database.")
+            for existing in collection.search_items(AUTH_RECORD_ATTRIBUTES):
+                if existing.item_path != items[0].item_path:
+                    raise RuntimeError("A different JARVIS auth record exists in the KeePassXC group.")
+            return items[0]
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError("Could not verify the KeePassXC authentication entry.") from exc
 
     def get_secret(self, name):
         if name != "dashboard.auth.account.v1":
             return None
         with self._lock:
-            collection = self._get_collection()
+            item = self._auth_item()
             try:
-                item = self._find_item(collection)
-                if item is None:
-                    return None
                 value = item.get_secret().decode("utf-8")
-            except RuntimeError:
-                raise
             except Exception as exc:
                 raise RuntimeError("Could not read the JARVIS auth record from KeePassXC.") from exc
         if len(value) > MAX_AUTH_RECORD_CHARS:
             raise RuntimeError("The KeePassXC JARVIS auth record exceeds its size limit.")
-        return value
+        return value or None
 
     def put_secret(self, name, value):
         self._validate_secret(name, value)
         secret = value.encode("utf-8")
         with self._lock:
-            collection = self._get_collection()
+            item = self._auth_item()
             try:
-                item = self._find_item(collection)
-                if item is None:
-                    collection.create_item(
-                        AUTH_RECORD_LABEL, AUTH_RECORD_ATTRIBUTES, secret,
-                        replace=False, content_type="application/json",
-                    )
-                else:
-                    item.set_secret(secret, content_type="application/json")
-                saved = self._find_item(collection)
-                if saved is None or not hmac.compare_digest(
-                        saved.get_secret(), secret):
+                item.set_secret(secret, content_type="application/json")
+                if not hmac.compare_digest(self._auth_item().get_secret(), secret):
                     raise RuntimeError("KeePassXC did not confirm the auth-record update.")
             except RuntimeError:
                 raise
@@ -264,22 +274,12 @@ class KeePassXCSecretStore:
                 raise RuntimeError("Could not write the JARVIS auth record to KeePassXC.") from exc
 
     def delete_secret(self, name):
-        if name != "dashboard.auth.account.v1":
-            return False
         with self._lock:
-            collection = self._get_collection()
-            try:
-                item = self._find_item(collection)
-                if item is None:
-                    return False
-                item.delete()
-                if self._find_item(collection) is not None:
-                    raise RuntimeError("KeePassXC did not confirm auth-record removal.")
-                return True
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                raise RuntimeError("Could not remove the migrated auth record from the JARVIS vault.") from exc
+            if self.get_secret(name) is None:
+                return False
+            # Keep the enrolled UUID available for a later setup.
+            self.put_secret(name, "")
+            return True
 
     def migrate_secret_from(self, source, name):
         """Copy, verify, and only then remove an older encrypted-vault record."""

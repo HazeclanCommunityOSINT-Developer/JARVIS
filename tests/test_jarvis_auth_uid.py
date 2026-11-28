@@ -161,6 +161,48 @@ class UidLoginTests(unittest.TestCase):
             self.manager.begin_login_uid(self.uid)
         self.assertEqual((caught.exception.status, caught.exception.code), (429, "login_rate_limited"))
 
+    def test_uid_window_expires_and_leaves_other_peers_and_factors_available(self):
+        with patch("time.monotonic", return_value=100):
+            for _ in range(5):
+                with self.assertRaises(AuthenticationError):
+                    self.manager.begin_login_uid("wrong", local=False, source="peer1")
+            with self.assertRaises(AuthenticationError) as caught:
+                self.manager.begin_login_uid(self.uid, local=False, source="peer1")
+            self.assertEqual(caught.exception.status, 429)
+            challenge = self.manager.begin_login_uid(self.uid, local=False, source="peer2")
+            self.manager.begin_login("owner", PASSWORD, challenge["challenge_id"], local=False)
+        with patch("time.monotonic", return_value=100 + 15 * 60):
+            self.assertIn("challenge_id", self.manager.begin_login_uid(self.uid, local=False, source="peer1"))
+
+    def test_full_public_uid_table_preserves_local_access_and_reclaims_expired_entries(self):
+        with patch("JARVIS_CLI_AUTHENTICATION.jarvis_auth.MAX_UID_SOURCES", 1):
+            with patch("time.monotonic", return_value=100):
+                with self.assertRaises(AuthenticationError):
+                    self.manager.begin_login_uid("wrong", local=False, source="first")
+                with self.assertRaises(AuthenticationError) as caught:
+                    self.manager.begin_login_uid(self.uid, local=False, source="second")
+                self.assertEqual(caught.exception.status, 429)
+                self.assertIn("challenge_id", self.manager.begin_login_uid(self.uid))
+            with patch("time.monotonic", return_value=100 + 15 * 60):
+                self.assertIn("challenge_id", self.manager.begin_login_uid(
+                    self.uid, local=False, source="second"))
+
+    def test_public_factor_failures_leave_local_login_available(self):
+        challenge = self.manager.begin_login_uid(self.uid, local=False)["challenge_id"]
+        for _ in range(5):
+            with self.assertRaises(AuthenticationError):
+                self.manager.begin_login("owner", "wrong", challenge, local=False)
+        with self.assertRaises(AuthenticationError) as caught:
+            self.manager.begin_login_uid(self.uid, local=False, source="other peer")
+        self.assertEqual(caught.exception.status, 429)
+        challenge = self.manager.begin_login_uid(self.uid)["challenge_id"]
+        self.manager.begin_login("owner", PASSWORD, challenge)
+        self.manager.verify_login_totp(challenge, current_totp(self.secret))
+        self.manager.verify_login_voice(challenge, self.twilio.codes[-1])
+        with self.assertRaises(AuthenticationError) as caught:
+            self.manager.begin_login_uid(self.uid, local=False)
+        self.assertEqual(caught.exception.status, 429)
+
     def test_malformed_uid_input_counts_as_a_failure(self):
         with self.assertRaises(AuthenticationError) as caught:
             self.manager.begin_login_uid({"uid": self.uid})
@@ -222,12 +264,15 @@ class UidRouteTests(unittest.TestCase):
             server.server_close()
 
     @staticmethod
-    def post(port, path, payload):
+    def post(port, path, payload, *, local=False):
         connection = HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            connection.request("POST", path, body=json.dumps(payload).encode(), headers={
-                "Host": ORIGIN.removeprefix("https://"), "Origin": ORIGIN,
-                "X-Forwarded-Proto": "https", "Content-Type": "application/json"})
+            origin = "http://localhost:8766" if local else ORIGIN
+            headers = {"Host": origin.split("://")[1], "Origin": origin,
+                       "Content-Type": "application/json"}
+            if not local:
+                headers["X-Forwarded-Proto"] = "https"
+            connection.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -250,6 +295,20 @@ class UidRouteTests(unittest.TestCase):
                 {"challenge_id": body["challenge_id"], "username": "owner", "password": PASSWORD})
             self.assertEqual(status, 200)
             self.assertEqual(body["phone"], "••••" + PHONE[-4:])
+
+    def test_public_uid_failures_leave_direct_local_login_available(self):
+        manager = AuthenticationManager(FakeVault(legacy_record()), FakeTwilio())
+        path = "/api/auth/login/uid"
+        with self.server() as port, patch.object(dashboard, "_auth_manager", manager):
+            for _ in range(5):
+                self.assertEqual(self.post(port, path, {"uid": "invalid", "local": True})[0], 401)
+            uid = {"uid": manager.startup_uid}
+            self.assertEqual(self.post(port, path, uid)[0], 429)
+            status, step = self.post(port, path, uid, local=True)
+            self.assertEqual(status, 200)
+            credentials = {"challenge_id": step["challenge_id"], "username": "owner",
+                           "password": PASSWORD}
+            self.assertEqual(self.post(port, "/api/auth/login/password", credentials, local=True)[0], 200)
 
     def test_sign_in_page_asks_for_the_uid_first(self):
         page = dashboard._AUTH_PAGE.decode("utf-8")

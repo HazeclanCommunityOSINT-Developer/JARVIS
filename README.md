@@ -325,9 +325,10 @@ created before UIDs existed are assigned one automatically on the next start.
 The UID is an identifier, not a secret factor. Each new dashboard login starts
 on the sign-in page by typing the UID; only then does it ask for the username and
 password, an authenticator code (or one unused recovery code), and a separate
-Twilio voice code to the account's verified phone. Wrong UIDs count toward the same
-login rate limit as wrong passwords, and the phone-recovery flow does not need
-the UID. The verified phone is initially the
+Twilio voice code to the account's verified phone. JARVIS limits incorrect UIDs by the validated origin and socket peer.
+Clients behind one tunnel share that origin’s UID limit. Later factors have a
+separate retry limit, and direct local access has its own retry budget and
+sign-in challenge slots. Phone recovery does not require the UID. The verified phone is initially the
 configured `location_owner_number`; after setup it is stored independently in
 the encrypted account record. Passwords are sent directly to salted
 scrypt (`N=2^15, r=8, p=3`); JARVIS does not pre-hash them with bcrypt or another
@@ -373,9 +374,22 @@ To store the dashboard auth record in KeePassXC, install the updated
 Tools → Settings → Secret Service Integration, and expose a dedicated group in
 that database's Secret Service settings. JARVIS uses
 `~/JARVIS_ENCRYPTED_VAULT-RUNTIME-V1.2.1.kdbx` by default; override it with
-`JARVIS_AUTH_KEEPASSXC_DATABASE` if you move the file. JARVIS selects the
-exposed collection by its database filename. You can also require a specific
+`JARVIS_AUTH_KEEPASSXC_DATABASE` if you move the file. You can also require a specific
 database title with `JARVIS_AUTH_KEEPASSXC_COLLECTION`.
+
+Enroll the auth entry once, including when upgrading an existing installation.
+
+1. Open the configured KDBX by its full path. In its exposed group, locate the
+   existing **JARVIS Dashboard Authentication** entry. For a fresh installation,
+   create an entry with that exact title and an empty password.
+2. Copy that entry’s UUID from the entry’s **Properties** tab. Set
+   `JARVIS_AUTH_KEEPASSXC_ENTRY_UUID` to the UUID in the environment that
+   launches JARVIS.
+3. In the same group, create an entry named **JARVIS Database Directory**. Set
+   its password to the literal placeholder `{DB_DIR}` and save the database.
+   KeePassXC expands the placeholder to the open file’s directory. JARVIS checks
+   it along with the filename and auth entry UUID before using the record.
+
 KeePassXC must be running, unlocked, and the active Secret Service provider in
 the same desktop session. JARVIS refuses to fall back to another secret store
 when this integration is configured. The KDBX file must be a regular file owned

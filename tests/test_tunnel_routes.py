@@ -109,7 +109,7 @@ class TunnelRoutesTests(unittest.TestCase):
 
     def test_account_and_debug_have_separate_routes_and_host_bound_sessions(self):
         manager = Mock()
-        manager.verify_login_voice.side_effect = lambda *args: {"session_token": "B" * 43}
+        manager.verify_login_voice.side_effect = lambda *args, local: {"session_token": "B" * 43}
         manager.is_authenticated.return_value = True
         manager.account_status.return_value = {}
         health = Mock(return_value={"checks": []})

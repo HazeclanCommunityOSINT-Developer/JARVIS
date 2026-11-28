@@ -49,6 +49,11 @@
 
 ### Fixed
 
+- Public sign-in failures and pending login challenges have separate limits
+  from direct local sign-in. Incorrect UIDs are counted per origin and socket peer.
+- KeePassXC auth storage checks the enrolled entry UUID and open database
+  directory before reading, updating, or migrating a dashboard account.
+  Existing installations must complete the enrollment steps in the README.
 - Dashboard requests from callers who are not signed in no longer return
   internal error text, such as "The vault is locked" or a KeePassXC Secret
   Service message. They receive a fixed message and the reason is printed in the

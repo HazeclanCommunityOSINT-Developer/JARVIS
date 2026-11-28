@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -77,6 +78,66 @@ class KeePassXCProviderTests(unittest.TestCase):
         collections.return_value = [target, Mock(collection_path=path+"_1234")]
         with self.assertRaisesRegex(RuntimeError, "same filename"):
             self.store._get_collection()
+
+    def test_missing_or_invalid_entry_pin_stops_before_connecting(self):
+        with patch.object(KeePassXCSecretStore, "_validate_database_path"), \
+                patch.object(KeePassXCSecretStore, "_load_secretstorage") as load:
+            for pin in (None, "", "wrong"):
+                with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "ENTRY_UUID"):
+                    KeePassXCSecretStore("/example.kdbx", entry_uuid=pin)
+            load.assert_not_called()
+
+    def test_only_the_enrolled_item_in_the_configured_directory_can_be_used(self):
+        self.store._lock = threading.RLock()
+        self.store.entry_uuid = "a" * 32
+        coll = Mock()
+        self.store._get_collection = Mock(return_value=coll)
+        record = Mock(item_path="/collection/vault/" + self.store.entry_uuid)
+        record.get_label.return_value = "JARVIS Dashboard Authentication"
+        marker = Mock()
+        marker.get_label.return_value = "JARVIS Database Directory"
+        marker.get_secret.return_value = b"/home/example"
+        matches = [record]
+
+        def search(attrs):
+            if attrs == {"Uuid": self.store.entry_uuid}:
+                return matches
+            if attrs == {"Title": "JARVIS Database Directory"}:
+                return [marker]
+            return []
+
+        coll.search_items.side_effect = search
+        key = "dashboard.auth.account.v1"
+        record.get_secret.return_value = b""
+        self.assertIsNone(self.store.get_secret(key))
+
+        def save(value, *, content_type):
+            record.get_secret.return_value = value
+
+        record.set_secret.side_effect = save
+        self.store.put_secret(key, "example")
+        self.assertEqual(self.store.get_secret(key), "example")
+        self.assertTrue(self.store.delete_secret(key))
+        self.assertIsNone(self.store.get_secret(key))
+
+        for directory, items in [(b"/other", [record]), (b"/home/example", [])]:
+            marker.get_secret.return_value = directory
+            matches[:] = items
+            record.reset_mock()
+            source = Mock()
+            source.get_secret.return_value = "existing account"
+            with self.assertRaises(RuntimeError):
+                self.store.get_secret(key)
+            with self.assertRaises(RuntimeError):
+                self.store.put_secret(key, "replacement")
+            with self.assertRaises(RuntimeError):
+                self.store.delete_secret(key)
+            with self.assertRaises(RuntimeError):
+                self.store.migrate_secret_from(source, key)
+            source.delete_secret.assert_not_called()
+            record.get_secret.assert_not_called()
+            record.set_secret.assert_not_called()
+            coll.create_item.assert_not_called()
 
     def test_public_status_and_invalid_setup_never_open_a_desktop_secret_prompt(self):
         vault = Mock()

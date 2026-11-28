@@ -23,6 +23,7 @@ MAX_LOGIN_CHALLENGES = 10
 MAX_ACCOUNT_CHANGE_CHALLENGES = 3
 MAX_PHONE_RECOVERY_CHALLENGES = 3
 SESSION_TTL_SECONDS = 8 * 60 * 60
+MAX_UID_SOURCES = 1024
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
 VOICE_CALL_LIMIT = 5
@@ -186,11 +187,13 @@ class AuthenticationManager:
         self._bootstrap_in_use = False
         self._otp_pepper = secrets.token_bytes(32)
         self._setup_challenges = {}
-        self._login_challenges = {}
+        self._login_challenges = {True: {}, False: {}}
         self._account_change_challenges = {}
         self._phone_recovery_challenges = {}
         self._sessions = {}
-        self._login_failures = deque()
+        # Keep the direct loopback owner's retry budget independent of public ingress.
+        self._login_failures = {True: deque(), False: deque()}
+        self._uid_failures = {True: {}, False: {}}
         self._voice_calls = deque()
 
     def _load_account(self):
@@ -394,18 +397,34 @@ class AuthenticationManager:
                 "JARVIS could not place the authentication call.", 503,
                 code="voice_unavailable") from exc
 
-    def _check_login_rate(self):
-        now = time.monotonic()
-        while (self._login_failures
-               and now - self._login_failures[0] >= LOGIN_FAILURE_WINDOW_SECONDS):
-            self._login_failures.popleft()
-        if len(self._login_failures) >= LOGIN_FAILURE_LIMIT:
+    @staticmethod
+    def _check_failure_window(failures, now):
+        while failures and now - failures[0] >= LOGIN_FAILURE_WINDOW_SECONDS:
+            failures.popleft()
+        if len(failures) >= LOGIN_FAILURE_LIMIT:
             raise AuthenticationError(
                 "Too many attempts. Try again later.", 429,
                 code="login_rate_limited")
 
-    def _record_login_failure(self):
-        self._login_failures.append(time.monotonic())
+    def _check_login_rate(self, local):
+        self._check_failure_window(self._login_failures[local], time.monotonic())
+
+    def _record_login_failure(self, local):
+        self._login_failures[local].append(time.monotonic())
+
+    def _uid_failure_window(self, local, source):
+        windows = self._uid_failures[local]
+        now = time.monotonic()
+        if source not in windows and len(windows) >= MAX_UID_SOURCES:
+            for key, failures in list(windows.items()):
+                if not failures or now - failures[-1] >= LOGIN_FAILURE_WINDOW_SECONDS:
+                    del windows[key]
+            if len(windows) >= MAX_UID_SOURCES:
+                raise AuthenticationError(
+                    "Too many attempts. Try again later.", 429, code="login_rate_limited")
+        failures = windows.setdefault(source, deque())
+        self._check_failure_window(failures, now)
+        return failures
 
     @staticmethod
     def _validate_username(username):
@@ -563,10 +582,11 @@ class AuthenticationManager:
             "uid": account["uid"],
         }
 
-    def begin_login_uid(self, uid):
+    def begin_login_uid(self, uid, *, local=True, source=None):
         """First sign-in step: the owner types the UID issued by this backend."""
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
+            failures = self._uid_failure_window(local, source)
             account = self._load_account()
             if account is None:
                 raise AuthenticationError("Dashboard account setup is required.", 409)
@@ -575,17 +595,18 @@ class AuthenticationManager:
             uid_ok = supplied is not None and hmac.compare_digest(
                 supplied.encode("ascii"), account["uid"].encode("ascii"))
             if not uid_ok:
-                self._record_login_failure()
+                failures.append(time.monotonic())
                 raise AuthenticationError(
                     "That UID is not recognized.", 401, code="uid_invalid")
+            self._uid_failures[local].pop(source, None)
             now = time.monotonic()
-            for stale_id, challenge in list(self._login_challenges.items()):
+            for stale_id, challenge in list(self._login_challenges[local].items()):
                 if challenge["expires"] <= now:
-                    self._login_challenges.pop(stale_id, None)
-            if len(self._login_challenges) >= MAX_LOGIN_CHALLENGES:
+                    self._login_challenges[local].pop(stale_id, None)
+            if len(self._login_challenges[local]) >= MAX_LOGIN_CHALLENGES:
                 raise AuthenticationError("Too many sign-in attempts are in progress.", 429)
             challenge_id = secrets.token_urlsafe(32)
-            self._login_challenges[challenge_id] = {
+            self._login_challenges[local][challenge_id] = {
                 "username": account["username"],
                 "phone": self._mask_phone(account["phone_number"]),
                 "expires": now + CHALLENGE_TTL_SECONDS,
@@ -594,20 +615,20 @@ class AuthenticationManager:
             }
         return {"challenge_id": challenge_id}
 
-    def begin_login(self, username, password, challenge_id):
+    def begin_login(self, username, password, challenge_id, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             account = self._load_account()
             if account is None:
                 raise AuthenticationError("Dashboard account setup is required.", 409)
             try:
                 challenge = self._check_challenge(
-                    self._login_challenges, challenge_id, "password")
+                    self._login_challenges[local], challenge_id, "password")
             except AuthenticationError as exc:
                 raise AuthenticationError(
                     "Enter your UID to start signing in.", 401, code="uid_required") from exc
             if challenge["username"] != account["username"]:
-                self._login_challenges.pop(challenge_id, None)
+                self._login_challenges[local].pop(challenge_id, None)
                 raise AuthenticationError(
                     "Enter your UID to start signing in.", 401, code="uid_required")
             supplied_username = ""
@@ -624,10 +645,10 @@ class AuthenticationManager:
             username_ok = hmac.compare_digest(
                 supplied_username_bytes, account["username"].encode("utf-8"))
             if not (password_ok and username_ok):
-                self._record_login_failure()
+                self._record_login_failure(local)
                 challenge["attempts"] += 1
                 if challenge["attempts"] >= MAX_CHALLENGE_ATTEMPTS:
-                    self._login_challenges.pop(challenge_id, None)
+                    self._login_challenges[local].pop(challenge_id, None)
                     raise AuthenticationError(
                         "Too many incorrect attempts. Enter your UID again.", 401,
                         code="uid_required")
@@ -658,14 +679,14 @@ class AuthenticationManager:
         del account["recovery_code_hashes"][matched]
         return True
 
-    def verify_login_totp(self, challenge_id, code):
+    def verify_login_totp(self, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_challenge(
-                self._login_challenges, challenge_id, "totp")
+                self._login_challenges[local], challenge_id, "totp")
             account = self._load_account()
             if account is None or challenge["username"] != account["username"]:
-                self._login_challenges.pop(challenge_id, None)
+                self._login_challenges[local].pop(challenge_id, None)
                 raise AuthenticationError("Authentication challenge is invalid or expired.", 401)
             counter = _match_totp(
                 account["totp_secret"], code, account["totp_last_counter"])
@@ -675,24 +696,24 @@ class AuthenticationManager:
                 counter = account["totp_last_counter"]
             else:
                 challenge["attempts"] += 1
-                self._record_login_failure()
+                self._record_login_failure(local)
                 if challenge["attempts"] >= MAX_CHALLENGE_ATTEMPTS:
-                    self._login_challenges.pop(challenge_id, None)
+                    self._login_challenges[local].pop(challenge_id, None)
                 raise AuthenticationError("Authenticator code is invalid or expired.", 401)
             self._store_account(account)
             challenge["stage"] = "voice"
             challenge["attempts"] = 0
             challenge["totp_counter"] = counter
-        return self.send_login_voice_code(challenge_id)
+        return self.send_login_voice_code(challenge_id, local=local)
 
-    def send_login_voice_code(self, challenge_id):
+    def send_login_voice_code(self, challenge_id, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_challenge(
-                self._login_challenges, challenge_id, "voice")
+                self._login_challenges[local], challenge_id, "voice")
             account = self._load_account()
             if account is None or account["username"] != challenge["username"]:
-                self._login_challenges.pop(challenge_id, None)
+                self._login_challenges[local].pop(challenge_id, None)
                 raise AuthenticationError("Authentication challenge is invalid or expired.", 401)
             if not self._voice_recipient_ready(account["phone_number"]):
                 raise AuthenticationError(
@@ -707,24 +728,24 @@ class AuthenticationManager:
         self._deliver_voice_code(phone_number, code, "dashboard sign-in")
         return {"challenge_id": challenge_id, "phone": self._mask_phone(phone_number)}
 
-    def verify_login_voice(self, challenge_id, code):
+    def verify_login_voice(self, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_challenge(
-                self._login_challenges, challenge_id, "voice")
+                self._login_challenges[local], challenge_id, "voice")
             if not challenge.get("voice_digest"):
                 raise AuthenticationError("Request an authentication call first.", 409)
             try:
                 valid = self._verify_voice_code(challenge, challenge_id, code)
             except AuthenticationError:
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise
             if not valid:
-                self._login_challenges.pop(challenge_id, None)
-                self._record_login_failure()
+                self._login_challenges[local].pop(challenge_id, None)
+                self._record_login_failure(local)
                 raise AuthenticationError("Authentication challenge expired. Sign in again.", 401)
-            self._login_challenges.pop(challenge_id, None)
-            self._login_failures.clear()
+            self._login_challenges[local].pop(challenge_id, None)
+            self._login_failures[local].clear()
             token = self._create_session(challenge["username"])
         return {"session_token": token}
 
@@ -772,16 +793,17 @@ class AuthenticationManager:
 
     def _invalidate_pending_authentication(self):
         """Prevent an in-flight sign-in or recovery from outliving a factor change."""
-        self._login_challenges.clear()
+        for challenges in self._login_challenges.values():
+            challenges.clear()
         self._account_change_challenges.clear()
         self._phone_recovery_challenges.clear()
 
-    def begin_account_change(self, session_token, change_type, password, factor_code):
+    def begin_account_change(self, session_token, change_type, password, factor_code, *, local=True):
         if change_type not in {"password", "authenticator", "phone"}:
             raise ValueError("Choose a supported account security change.")
         session_digest = self._session_token_digest(session_token)
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             if session_digest is None or not self.is_authenticated(session_token):
                 raise AuthenticationError("Sign in again to change account security.", 401)
             account = self._load_account()
@@ -808,7 +830,7 @@ class AuthenticationManager:
             elif self._consume_recovery_code(account, factor_code):
                 factor_ok = True
             if not (password_ok and factor_ok):
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError(
                     "The current password or authenticator code is incorrect.", 401)
             self._check_voice_rate()
@@ -837,9 +859,9 @@ class AuthenticationManager:
             raise
         return {"challenge_id": challenge_id, "phone": self._mask_phone(phone_number)}
 
-    def verify_account_change_voice(self, session_token, challenge_id, code):
+    def verify_account_change_voice(self, session_token, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_account_change(
                 challenge_id, session_token, "current_voice")
             account = self._load_account()
@@ -850,11 +872,11 @@ class AuthenticationManager:
             try:
                 valid = self._verify_voice_code(challenge, challenge_id, code)
             except AuthenticationError:
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise
             if not valid:
                 self._account_change_challenges.pop(challenge_id, None)
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError(
                     "Authentication challenge expired. Restart the security change.", 401)
             challenge.pop("voice_digest", None)
@@ -891,7 +913,7 @@ class AuthenticationManager:
         return {"message": "Password changed. Other dashboard sessions were signed out.",
                 "session_token": session}
 
-    def complete_authenticator_change(self, session_token, challenge_id, code):
+    def complete_authenticator_change(self, session_token, challenge_id, code, *, local=True):
         with self._lock:
             challenge = self._check_account_change(
                 challenge_id, session_token, "new_authenticator")
@@ -903,7 +925,7 @@ class AuthenticationManager:
             counter = _match_totp(challenge["new_totp_secret"], code)
             if counter is None:
                 challenge["attempts"] += 1
-                self._record_login_failure()
+                self._record_login_failure(local)
                 if challenge["attempts"] >= MAX_CHALLENGE_ATTEMPTS:
                     self._account_change_challenges.pop(challenge_id, None)
                 raise AuthenticationError("New authenticator code is invalid or expired.", 401)
@@ -920,7 +942,7 @@ class AuthenticationManager:
             "recovery_codes": recovery_codes,
         }
 
-    def begin_phone_rebind(self, session_token, challenge_id, new_phone):
+    def begin_phone_rebind(self, session_token, challenge_id, new_phone, *, local=True):
         if not isinstance(new_phone, str) or not PHONE_RE.fullmatch(new_phone):
             raise ValueError("Enter the new phone number in E.164 format.")
         with self._lock:
@@ -938,7 +960,7 @@ class AuthenticationManager:
                     "Add the new phone to Twilio's allowed list and make sure it is not blocked before rebinding.",
                     409,
                 )
-            self._check_login_rate()
+            self._check_login_rate(local)
             self._reserve_voice_call()
             code, digest = self._new_voice_code(challenge_id)
             challenge.update({
@@ -961,9 +983,9 @@ class AuthenticationManager:
             raise
         return {"challenge_id": challenge_id, "phone": self._mask_phone(new_phone)}
 
-    def complete_phone_rebind(self, session_token, challenge_id, code):
+    def complete_phone_rebind(self, session_token, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_account_change(
                 challenge_id, session_token, "new_phone_voice")
             account = self._load_account()
@@ -975,11 +997,11 @@ class AuthenticationManager:
             try:
                 valid = self._verify_voice_code(challenge, challenge_id, code)
             except AuthenticationError:
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise
             if not valid:
                 self._account_change_challenges.pop(challenge_id, None)
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError(
                     "Phone verification expired. Restart the security change.", 401)
             account["phone_number"] = challenge["new_phone"]
@@ -992,11 +1014,11 @@ class AuthenticationManager:
 
     def begin_phone_recovery(
             self, username, recovery_code_one, recovery_code_two,
-            new_phone, new_password):
+            new_phone, new_password, *, local=True):
         if not isinstance(new_phone, str) or not PHONE_RE.fullmatch(new_phone):
             raise ValueError("Enter the new phone number in E.164 format.")
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             account = self._load_account()
             if account is None:
                 raise AuthenticationError("Dashboard account setup is required.", 409)
@@ -1004,14 +1026,14 @@ class AuthenticationManager:
             username_ok = hmac.compare_digest(
                 supplied_username.encode("utf-8"), account["username"].encode("utf-8"))
             if not username_ok:
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError("Phone recovery authorization failed.", 401)
             if (not isinstance(recovery_code_one, str)
                     or not isinstance(recovery_code_two, str)
                     or recovery_code_one == recovery_code_two
                     or not self._consume_recovery_code(account, recovery_code_one)
                     or not self._consume_recovery_code(account, recovery_code_two)):
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError("Phone recovery authorization failed.", 401)
             if new_phone == account["phone_number"]:
                 raise ValueError("The recovery phone must differ from the current number.")
@@ -1052,9 +1074,9 @@ class AuthenticationManager:
             raise
         return {"challenge_id": challenge_id, "phone": self._mask_phone(new_phone)}
 
-    def verify_phone_recovery(self, challenge_id, code):
+    def verify_phone_recovery(self, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_challenge(
                 self._phone_recovery_challenges, challenge_id, "new_phone_voice")
             account = self._load_account()
@@ -1066,11 +1088,11 @@ class AuthenticationManager:
             try:
                 valid = self._verify_voice_code(challenge, challenge_id, code)
             except AuthenticationError:
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise
             if not valid:
                 self._phone_recovery_challenges.pop(challenge_id, None)
-                self._record_login_failure()
+                self._record_login_failure(local)
                 raise AuthenticationError("Phone recovery expired. Start recovery again.", 401)
             challenge.pop("voice_digest", None)
             challenge["attempts"] = 0
@@ -1082,9 +1104,9 @@ class AuthenticationManager:
                 "period_seconds": TOTP_PERIOD_SECONDS,
             }
 
-    def complete_phone_recovery(self, challenge_id, code):
+    def complete_phone_recovery(self, challenge_id, code, *, local=True):
         with self._lock:
-            self._check_login_rate()
+            self._check_login_rate(local)
             challenge = self._check_challenge(
                 self._phone_recovery_challenges, challenge_id, "new_authenticator")
             account = self._load_account()
@@ -1096,7 +1118,7 @@ class AuthenticationManager:
             counter = _match_totp(challenge["new_totp_secret"], code)
             if counter is None:
                 challenge["attempts"] += 1
-                self._record_login_failure()
+                self._record_login_failure(local)
                 if challenge["attempts"] >= MAX_CHALLENGE_ATTEMPTS:
                     self._phone_recovery_challenges.pop(challenge_id, None)
                 raise AuthenticationError("New authenticator code is invalid or expired.", 401)
@@ -1108,7 +1130,7 @@ class AuthenticationManager:
             account["recovery_code_hashes"] = recovery_hashes
             self._store_account(account)
             self._invalidate_pending_authentication()
-            self._login_failures.clear()
+            self._login_failures[local].clear()
             session = self._rotate_sessions(account["username"])
         return {
             "message": "Account recovery completed. Save the new recovery codes.",
