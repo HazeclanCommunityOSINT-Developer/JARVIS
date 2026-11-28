@@ -1,5 +1,5 @@
 """KeePassXC-backed auth records through its Secret Service D-Bus provider."""
-import hmac
+import json
 import os
 import re
 import shutil
@@ -48,7 +48,7 @@ class _ProviderConnection:
 
 
 class KeePassXCSecretStore:
-    """Implement the vault secret-store interface using an exposed KDBX collection.
+    """Read dashboard credentials from the enrolled KeePassXC entry.
 
     KeePassXC owns the database key and file updates. JARVIS only receives the
     single auth record through the Secret Service API while KeePassXC is running,
@@ -216,13 +216,6 @@ class KeePassXCSecretStore:
             raise RuntimeError(
                 "Could not access the configured KeePassXC database collection.") from exc
 
-    @staticmethod
-    def _validate_secret(name, value):
-        if (name != "dashboard.auth.account.v1"
-                or not isinstance(value, str)
-                or len(value) > MAX_AUTH_RECORD_CHARS):
-            raise ValueError("KeePassXC accepts only the bounded JARVIS auth record.")
-
     def _auth_item(self, *, request_access=False):
         collection = self._get_collection()
         try:
@@ -253,59 +246,59 @@ class KeePassXCSecretStore:
         except Exception as exc:
             raise RuntimeError("Could not verify the KeePassXC authentication entry.") from exc
 
-    def get_secret(self, name):
-        if name != "dashboard.auth.account.v1":
-            return None
-        with self._lock:
-            item = self._auth_item()
-            try:
-                value = item.get_secret().decode("utf-8")
-            except Exception as exc:
-                raise RuntimeError("Could not read the JARVIS auth record from KeePassXC.") from exc
-        if len(value) > MAX_AUTH_RECORD_CHARS:
-            raise RuntimeError("The KeePassXC JARVIS auth record exceeds its size limit.")
-        return value or None
+    @staticmethod
+    def _username(item):
+        from .jarvis_auth import USERNAME_RE
+        name = item.get_attributes().get("UserName", "")
+        if not USERNAME_RE.fullmatch(name):
+            raise RuntimeError("Set the dashboard entry Username to 3–32 letters, numbers, dots, underscores or hyphens.")
+        return name
 
-    def put_secret(self, name, value):
-        self._validate_secret(name, value)
-        secret = value.encode("utf-8")
+    def read_username(self):
         with self._lock:
-            item = self._auth_item()
-            try:
-                item.set_secret(secret, content_type="application/json")
-                if not hmac.compare_digest(self._auth_item().get_secret(), secret):
-                    raise RuntimeError("KeePassXC did not confirm the auth-record update.")
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                raise RuntimeError("Could not write the JARVIS auth record to KeePassXC.") from exc
+            return self._username(self._auth_item())
 
-    def delete_secret(self, name):
-        with self._lock:
-            if self.get_secret(name) is None:
-                return False
-            # Keep the enrolled UUID available for a later setup.
-            self.put_secret(name, "")
-            return True
-
-    def migrate_secret_from(self, source, name):
-        """Copy, verify, and only then remove an older encrypted-vault record."""
-        old_value = source.get_secret(name)
-        new_value = self.get_secret(name)
-        if old_value is None:
+    @staticmethod
+    def _legacy_record(secret):
+        if not secret.lstrip().startswith(b"{"):
             return False
-        if new_value is not None and not hmac.compare_digest(
-                old_value.encode("utf-8"), new_value.encode("utf-8")):
+        try:
+            parsed = json.loads(secret)
+        except (ValueError, UnicodeError, RecursionError):
+            return False
+        return isinstance(parsed, dict) and "password_hash" in parsed and "totp_secret" in parsed
+
+    def read_credentials(self):
+        from .jarvis_auth import PASSWORD_MIN_CHARS, PASSWORD_MAX_CHARS
+        with self._lock:
+            item = self._auth_item()
+            username = self._username(item)
+            password = item.get_secret()
+            if self._legacy_record(password):
+                raise RuntimeError("The enrolled entry still contains the legacy dashboard account record.")
+            try:
+                length = len(password.decode("utf-8"))
+            except UnicodeError:
+                raise RuntimeError("The enrolled KeePassXC Password must be text.") from None
+            if not PASSWORD_MIN_CHARS <= length <= PASSWORD_MAX_CHARS:
+                raise RuntimeError("Set the enrolled KeePassXC Password to 12–1024 characters.")
+            return username, password
+
+    def import_legacy_account(self, vault):
+        """Preserve MFA state before the operator replaces an old JSON secret."""
+        from .jarvis_auth import ACCOUNT_SECRET_NAME, AuthenticationManager
+        with self._lock:
+            secret = self._auth_item().get_secret()
+            if not self._legacy_record(secret):
+                return
+            if len(secret) > MAX_AUTH_RECORD_CHARS:
+                raise RuntimeError("Legacy dashboard account record is too large.")
+            raw = secret.decode("utf-8")
+            account = AuthenticationManager.decode_account(raw)
+            vault.put_secret_if_absent(ACCOUNT_SECRET_NAME, raw)
+            if AuthenticationManager.decode_account(vault.get_secret(ACCOUNT_SECRET_NAME)) != account:
+                raise RuntimeError("The archive and legacy KeePassXC account records differ. Resolve the conflict before starting.")
             raise RuntimeError(
-                "JARVIS auth records differ between KeePassXC and the encrypted vault; refusing automatic migration.")
-        if new_value is None:
-            self.put_secret(name, old_value)
-            new_value = self.get_secret(name)
-            if (new_value is None or not hmac.compare_digest(
-                    old_value.encode("utf-8"), new_value.encode("utf-8"))):
-                raise RuntimeError(
-                    "KeePassXC auth-record migration did not verify; the original vault record was preserved.")
-        if not source.delete_secret(name) or source.get_secret(name) is not None:
-            raise RuntimeError(
-                "KeePassXC holds the verified auth record, but the old vault copy could not be removed.")
-        return True
+                "Verified the legacy MFA record in the encrypted archive. In the enrolled entry, "
+                "remove the old FDO_SECRETS_DATA attachment if present, set the Username and "
+                "Password for dashboard login, save, and restart JARVIS.")

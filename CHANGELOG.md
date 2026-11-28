@@ -37,6 +37,10 @@
 
 ### Changed
 
+- Dashboard sign-in reads the enrolled KeePassXC entry’s Username and Password
+  on each password check. The encrypted JARVIS archive holds MFA and recovery
+  state. Upgrading a legacy KeePassXC account record verifies the archive copy
+  before requesting any manual entry edits.
 - Outbound Twilio calls now require a clear reason that is spoken at the start
   of the call.
 - Telegram settings can now be enabled and restarted from the dashboard.

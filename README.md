@@ -330,12 +330,10 @@ Clients behind one tunnel share that origin’s UID limit. Later factors have a
 separate retry limit, and direct local access has its own retry budget and
 sign-in challenge slots. Phone recovery does not require the UID. The verified phone is initially the
 configured `location_owner_number`; after setup it is stored independently in
-the encrypted account record. Passwords are sent directly to salted
-scrypt (`N=2^15, r=8, p=3`); JARVIS does not pre-hash them with bcrypt or another
-hash. Existing account hashes made with the previous scrypt cost are upgraded
-after a successful password check. Account secrets, including the TOTP seed,
-are encrypted in the JARVIS vault by default or in the selected KeePassXC
-database when that integration is enabled. Dashboard sessions
+the encrypted account record. At each password check JARVIS reads the **Username** and **Password**
+fields of the enrolled KeePassXC entry. Saved edits take effect on the next
+dashboard login. UID, TOTP, voice verification and recovery codes are managed
+by JARVIS in its encrypted archive. Dashboard sessions
 are held in memory and expire after eight hours or a JARVIS restart. Voice OTP
 uses Programmable Voice and waits for a keypad press before speaking the code.
 Phone-number takeover or call interception can still defeat this factor; protect
@@ -369,7 +367,7 @@ and authenticator, rotates the recovery codes, and signs out all other sessions.
 The new codes are shown once. Keep recovery codes offline and maintain more than
 two unused codes for a recovery attempt.
 
-To store the dashboard auth record in KeePassXC, install the updated
+To use KeePassXC dashboard credentials, install the updated
 `requirements-vault.txt`, open and unlock the intended KDBX in KeePassXC, enable
 Tools → Settings → Secret Service Integration, and expose a dedicated group in
 that database's Secret Service settings. JARVIS uses
@@ -381,7 +379,8 @@ Enroll the auth entry once, including when upgrading an existing installation.
 
 1. Open the configured KDBX by its full path. In its exposed group, locate the
    existing **JARVIS Dashboard Authentication** entry. For a fresh installation,
-   create an entry with that exact title and an empty password.
+   create an entry with that exact title. Set its Username to 3–32 letters, digits,
+   dots, underscores, or hyphens and its Password to 12–1024 characters.
 2. Copy that entry’s UUID from the entry’s **Properties** tab. Set
    `JARVIS_AUTH_KEEPASSXC_ENTRY_UUID` to the UUID in the environment that
    launches JARVIS.
@@ -415,11 +414,13 @@ KeePassXC's Secret Service and does not read the key file directly. Keep the
 `.config` directory owner-only (`0700`) and the key file owner-readable
 (`0400`). Git ignores the entire `.config` directory; never commit the key file.
 
-On first startup with the integration enabled, JARVIS copies the dashboard auth
-record from its encrypted vault into KeePassXC, reads it back to verify the
-copy, and then removes the old copy. Conflicting records stop startup for manual
-resolution. Voice archives and transcript data remain in the encrypted JARVIS
-vault.
+When upgrading an older installation with a structured JARVIS account in the
+enrolled entry, startup copies and verifies its MFA state in the encrypted
+archive. If the archive already has a conflicting record, startup stops.
+After JARVIS confirms the copy, set the entry’s Username and Password and remove
+the legacy `FDO_SECRETS_DATA` attachment if present. Save and restart. JARVIS
+reads the enrolled entry and leaves edits to KeePassXC. The directory marker
+must retain its literal `{DB_DIR}` placeholder.
 
 The Debug tab also reports local runtime, disk, memory, dependency, and recent
 error information. Its terminal starts a short-lived Podman or Docker container

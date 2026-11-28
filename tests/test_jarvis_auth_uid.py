@@ -5,7 +5,7 @@ import re
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import jarvis_dashboard as dashboard
 from jarvis_ingress import permits
@@ -143,6 +143,26 @@ class UidLoginTests(unittest.TestCase):
         self.manager.verify_login_totp(challenge, current_totp(self.secret))
         session = self.manager.verify_login_voice(challenge, self.twilio.codes[-1])
         self.assertTrue(self.manager.is_authenticated(session["session_token"]))
+
+    def test_saved_keepass_edits_apply_at_login_and_preserve_mfa(self):
+        provider = Mock()
+        manager = AuthenticationManager(self.manager.vault, self.twilio, credentials=provider)
+        provider.read_credentials.return_value = ("Before", b"first example password")
+        first = manager.begin_login_uid(self.uid)["challenge_id"]
+        manager.begin_login("before", "first example password", first)
+        provider.read_credentials.return_value = ("After", b"updated example password")
+        challenge = manager.begin_login_uid(self.uid)["challenge_id"]
+        for name, password in (("before", "first example password"), ("owner", PASSWORD)):
+            with self.assertRaises(AuthenticationError):
+                manager.begin_login(name, password, challenge)
+        manager.begin_login("AFTER", "updated example password", challenge)
+        manager.verify_login_totp(challenge, current_totp(self.secret))
+        result = manager.verify_login_voice(challenge, self.twilio.codes[-1])
+        self.assertTrue(manager.is_authenticated(result["session_token"]))
+        provider.read_credentials.side_effect = RuntimeError("KeePassXC is locked")
+        challenge = manager.begin_login_uid(self.uid)["challenge_id"]
+        with self.assertRaises(RuntimeError):
+            manager.begin_login("after", "updated example password", challenge)
 
     def test_password_step_requires_a_uid_challenge(self):
         for challenge in (None, "", "x" * 43, "A" * 43):

@@ -35,9 +35,7 @@ import numpy as np
 import ollama
 from faster_whisper import WhisperModel
 import jarvis_dashboard as dashboard
-from JARVIS_CLI_AUTHENTICATION.jarvis_auth import (
-    ACCOUNT_SECRET_NAME, AuthenticationManager,
-)
+from JARVIS_CLI_AUTHENTICATION.jarvis_auth import AuthenticationManager
 from JARVIS_CLI_AUTHENTICATION.jarvis_face import FaceRecognitionService
 from jarvis_call_assistance import CallerAssistance
 from jarvis_debug_terminal import BrowserTerminal
@@ -1211,7 +1209,7 @@ SPEAK_LOCK = threading.RLock()
 PRESENCE_QUEUE = queue.Queue(maxsize=20)
 FACE_SERVICE = None
 JARVIS_VAULT = ConversationVault()
-JARVIS_AUTH_STORE = JARVIS_VAULT
+JARVIS_CREDENTIALS = None
 DEBUG_TERMINAL = BrowserTerminal()
 atexit.register(DEBUG_TERMINAL.close_active)
 atexit.register(JARVIS_VAULT.lock)
@@ -2280,7 +2278,7 @@ def debug_terminal_request(action, payload):
 
 def main():
     global CURRENT_USER_PROFILE, FACE_SERVICE, FOLLOW_UP_READY, TWILIO_BRIDGE
-    global JARVIS_AUTH, JARVIS_AUTH_STORE
+    global JARVIS_AUTH
     global AUDIO_LIBRARY, DOWNLOADS_DIR, VLC_PLAYER, TELEGRAM_BOT
     global FACTS, stt
     FOLLOW_UP_READY = False
@@ -2320,7 +2318,7 @@ def main():
         TWILIO_BRIDGE = None
         print(f"[twilio] {exc}")
         dashboard.add_event("Twilio error", str(exc))
-    JARVIS_AUTH = AuthenticationManager(JARVIS_AUTH_STORE, TWILIO_BRIDGE)
+    JARVIS_AUTH = AuthenticationManager(JARVIS_VAULT, TWILIO_BRIDGE, credentials=JARVIS_CREDENTIALS)
     dashboard.configure_authentication(JARVIS_AUTH)
     if JARVIS_AUTH.bootstrap_token:
         print("[auth] Temporary dashboard setup token (enter in the local dashboard):")
@@ -2514,7 +2512,7 @@ def main():
 
 def unlock_vault_at_startup():
     """Initialize or unlock encrypted vault data before starting any services."""
-    global JARVIS_AUTH_STORE
+    global JARVIS_CREDENTIALS
     if not sys.stdin.isatty():
         raise RuntimeError("Unlock the encrypted vault from an interactive terminal.")
 
@@ -2555,11 +2553,11 @@ def unlock_vault_at_startup():
     auth_store = KeePassXCSecretStore.open_at_startup(
         database_path, collection_label,
         entry_uuid=os.environ.get("JARVIS_AUTH_KEEPASSXC_ENTRY_UUID"))
-    migrated = auth_store.migrate_secret_from(JARVIS_VAULT, ACCOUNT_SECRET_NAME)
-    JARVIS_AUTH_STORE = auth_store
-    print("[auth] KeePassXC Secret Service is active for dashboard auth records.")
-    if migrated:
-        print("[auth] Existing dashboard auth record migrated and verified.")
+    auth_store.import_legacy_account(JARVIS_VAULT)
+    auth_store.read_credentials()
+    JARVIS_CREDENTIALS = auth_store
+    print("[auth] Dashboard credentials verified in KeePassXC. MFA state uses the encrypted archive.")
+
 
 
 if __name__ == "__main__":

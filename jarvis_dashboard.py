@@ -1831,9 +1831,13 @@ _PAGE = """<!doctype html>
       const message=document.getElementById("account-message");message.textContent="Loading account status…";
       try{const response=await fetch("/api/auth/account",{cache:"no-store"});const data=await response.json();
         if(!response.ok){if(response.status===401)location.assign("/login");throw new Error(data.error||"Could not read account status.");}
+        const change=document.querySelector('#security-stepup-form select[name="change_type"]');
+        if(data.keepass_credentials && change.querySelector('option[value="password"]')){
+          change.querySelector('option[value="password"]').remove();
+        }
         put("account-username",data.username);put("account-uid",data.uid);put("account-phone",data.voice_phone);
         put("account-recovery-count",String(data.recovery_codes_remaining));
-        message.textContent=`${data.authenticator} · ${data.voice_factor}`;
+        message.textContent=`${data.authenticator} · ${data.voice_factor}`+(data.keepass_credentials?" · Edit your username and password in KeePassXC.":"");
       }catch(error){message.textContent=error.message||"Account status unavailable.";}
     }
     document.getElementById("account-refresh").addEventListener("click",refreshAccountStatus);
@@ -2016,7 +2020,7 @@ _AUTH_PAGE = """<!doctype html>
     <div class="row"><button id="phone-recovery-toggle" type="button" hidden>Lost access to your current phone?</button></div>
     <section id="phone-recovery-section" hidden>
       <h2>Recover account and phone</h2>
-      <p>Use two different unused recovery codes, verify a new phone number, then enroll a replacement authenticator. This sets a new password and replaces the verified phone and authenticator. The new number must already be in Twilio's allowed list and must not be blocked. Recovery codes are consumed when the request is accepted, even if the call is not answered or setup is not completed.</p>
+      <p>Use two different unused recovery codes, verify a new phone number, then enroll a replacement authenticator. This replaces the verified phone and authenticator. The new number must already be in Twilio's allowed list and must not be blocked. Recovery codes are consumed when the request is accepted, even if the call is not answered or setup is not completed.</p>
       <form id="phone-recovery-form">
         <label class="setting">Username<input name="username" autocomplete="username" required maxlength="32"></label>
         <label class="setting">Unused recovery code 1<input name="recovery_code_one" autocomplete="off" autocapitalize="none" spellcheck="false" required maxlength="128"></label>
@@ -2067,7 +2071,15 @@ _AUTH_PAGE = """<!doctype html>
     const status=await response.json();if(!response.ok)throw new Error(status.error||"Authentication is unavailable.");
     const managesAccount=["local","account"].includes(document.body.dataset.site);
     byId("account-link").hidden=managesAccount||!"__ACCOUNT_ORIGIN__";
-    if(status.setup_required){byId("setup-section").hidden=!managesAccount;byId("global-message").textContent=!managesAccount?"Complete account setup in Account security or the local dashboard.":status.voice_ready?"Create the dashboard account.":"Configure Twilio outbound voice, the HTTPS webhook origin, and the allowlisted location-owner number before account setup.";}
+    if(status.keepass_credentials){
+      const form=byId("phone-recovery-form");
+      for(const name of ["new_password","confirm_password"]){
+        form.elements[name].disabled=true;
+        form.elements[name].closest("label").hidden=true;
+      }
+      byId("setup-form").elements.password.autocomplete="current-password";
+    }
+    if(status.setup_required){byId("setup-section").hidden=!managesAccount;byId("global-message").textContent=!managesAccount?"Complete account setup in Account security or the local dashboard.":status.voice_ready?(status.keepass_credentials?"Enter the enrolled KeePassXC username and password to set up MFA.":"Create the dashboard account."):"Configure Twilio outbound voice, the HTTPS webhook origin, and the allowlisted location-owner number before account setup.";}
     else{byId("login-section").hidden=false;byId("phone-recovery-toggle").hidden=!managesAccount;
       byId("global-message").textContent=status.voice_ready?"Enter your dashboard credentials.":"The current verified phone is unavailable. Restore it or use phone recovery with two unused recovery codes and a new allowlisted phone.";}
   }).catch(showError);

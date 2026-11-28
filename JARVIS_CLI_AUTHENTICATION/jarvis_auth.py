@@ -174,7 +174,8 @@ def _totp_uri(username, secret):
 class AuthenticationManager:
     """Single-owner dashboard account with password, TOTP, and voice challenges."""
 
-    def __init__(self, vault, twilio_bridge=None):
+    def __init__(self, vault, twilio_bridge=None, *, credentials=None):
+        self.credentials = credentials
         self.vault = vault
         self.twilio_bridge = twilio_bridge
         self._lock = threading.RLock()
@@ -198,6 +199,10 @@ class AuthenticationManager:
 
     def _load_account(self):
         raw = self.vault.get_secret(ACCOUNT_SECRET_NAME)
+        return self.decode_account(raw)
+
+    @staticmethod
+    def decode_account(raw):
         if raw is None:
             return None
         try:
@@ -259,6 +264,23 @@ class AuthenticationManager:
             raise RuntimeError("The encrypted dashboard account record has an invalid format.")
         return account
 
+    def _credentials_match(self, account, username, password):
+        """Passing no username checks the password for an authenticated step-up."""
+        if self.credentials is None:
+            expected_name = account["username"]
+            password_ok = _verify_password(account["password_hash"], password)
+        else:
+            expected_name, expected_password = self.credentials.read_credentials()
+            try:
+                password_ok = (isinstance(password, str) and len(password) <= PASSWORD_MAX_CHARS
+                               and hmac.compare_digest(password.encode("utf-8"), expected_password))
+            except UnicodeError:
+                password_ok = False
+        if username is None:
+            return password_ok
+        return (password_ok and isinstance(username, str) and username.isascii()
+                and hmac.compare_digest(username.lower(), expected_name.lower()))
+
     def _ensure_uid(self, account):
         """Give accounts created before UIDs existed a UID, stored with the record."""
         if "uid" not in account:
@@ -299,6 +321,7 @@ class AuthenticationManager:
         else:
             voice_ready = self._voice_recipient_ready(phone)
         return {
+            "keepass_credentials": self.credentials is not None,
             "setup_required": phone is None,
             "uid_required": phone is not None,
             "voice_ready": voice_ready,
@@ -343,7 +366,8 @@ class AuthenticationManager:
         if account is None:
             raise AuthenticationError("Dashboard account setup is not complete.", 409)
         return {
-            "username": account["username"],
+            "username": self.credentials.read_username() if self.credentials else account["username"],
+            "keepass_credentials": self.credentials is not None,
             "uid": account.get("uid"),
             "voice_phone": self._mask_phone(account["phone_number"]),
             "authenticator": "TOTP enabled",
@@ -460,7 +484,9 @@ class AuthenticationManager:
                     self._setup_challenges.pop(stale_id, None)
             if len(self._setup_challenges) >= MAX_SETUP_CHALLENGES:
                 raise AuthenticationError("Too many account setup attempts are in progress.", 429)
-            password_hash = _hash_password(password)
+            if self.credentials and not self._credentials_match(None, username, password):
+                raise AuthenticationError("Enter the Username and Password from the enrolled KeePassXC entry.", 401)
+            password_hash = _hash_password(secrets.token_urlsafe(32) if self.credentials else password)
             challenge_id = secrets.token_urlsafe(32)
             code, code_digest = self._new_voice_code(challenge_id)
             self._bootstrap_in_use = True
@@ -631,20 +657,7 @@ class AuthenticationManager:
                 self._login_challenges[local].pop(challenge_id, None)
                 raise AuthenticationError(
                     "Enter your UID to start signing in.", 401, code="uid_required")
-            supplied_username = ""
-            if isinstance(username, str) and len(username) <= 32:
-                try:
-                    supplied_username = username.lower()
-                except UnicodeError:
-                    pass
-            password_ok = _verify_password(account["password_hash"], password)
-            try:
-                supplied_username_bytes = supplied_username.encode("utf-8")
-            except UnicodeError:
-                supplied_username_bytes = b""
-            username_ok = hmac.compare_digest(
-                supplied_username_bytes, account["username"].encode("utf-8"))
-            if not (password_ok and username_ok):
+            if not isinstance(username, str) or not self._credentials_match(account, username, password):
                 self._record_login_failure(local)
                 challenge["attempts"] += 1
                 if challenge["attempts"] >= MAX_CHALLENGE_ATTEMPTS:
@@ -655,7 +668,7 @@ class AuthenticationManager:
                 raise AuthenticationError("Username or password is incorrect.", 401)
             password_parameters = tuple(
                 map(int, account["password_hash"].split("$")[1:4]))
-            if password_parameters != PASSWORD_SCRYPT_CURRENT_PARAMS:
+            if self.credentials is None and password_parameters != PASSWORD_SCRYPT_CURRENT_PARAMS:
                 account["password_hash"] = _hash_password(password)
                 self._store_account(account)
             challenge["stage"] = "totp"
@@ -799,6 +812,8 @@ class AuthenticationManager:
         self._phone_recovery_challenges.clear()
 
     def begin_account_change(self, session_token, change_type, password, factor_code, *, local=True):
+        if self.credentials and change_type == "password":
+            raise AuthenticationError("Change the dashboard password in the enrolled KeePassXC entry.", 409)
         if change_type not in {"password", "authenticator", "phone"}:
             raise ValueError("Choose a supported account security change.")
         session_digest = self._session_token_digest(session_token)
@@ -821,7 +836,7 @@ class AuthenticationManager:
             if len(self._account_change_challenges) >= MAX_ACCOUNT_CHANGE_CHALLENGES:
                 raise AuthenticationError(
                     "Too many account security changes are in progress.", 429)
-            password_ok = _verify_password(account["password_hash"], password)
+            password_ok = self._credentials_match(account, None, password)
             counter = _match_totp(
                 account["totp_secret"], factor_code, account["totp_last_counter"])
             factor_ok = counter is not None
@@ -1023,8 +1038,8 @@ class AuthenticationManager:
             if account is None:
                 raise AuthenticationError("Dashboard account setup is required.", 409)
             supplied_username = username.lower() if isinstance(username, str) else ""
-            username_ok = hmac.compare_digest(
-                supplied_username.encode("utf-8"), account["username"].encode("utf-8"))
+            expected_name = self.credentials.read_username().lower() if self.credentials else account["username"]
+            username_ok = supplied_username.isascii() and supplied_username == expected_name
             if not username_ok:
                 self._record_login_failure(local)
                 raise AuthenticationError("Phone recovery authorization failed.", 401)
@@ -1048,7 +1063,7 @@ class AuthenticationManager:
                     self._phone_recovery_challenges.pop(stale_id, None)
             if len(self._phone_recovery_challenges) >= MAX_PHONE_RECOVERY_CHALLENGES:
                 raise AuthenticationError("Too many phone recovery attempts are in progress.", 429)
-            new_password_hash = _hash_password(new_password)
+            new_password_hash = account["password_hash"] if self.credentials else _hash_password(new_password)
             new_totp_secret = _new_totp_secret()
             challenge_id = secrets.token_urlsafe(32)
             code, digest = self._new_voice_code(challenge_id)

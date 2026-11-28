@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 import threading
 import unittest
@@ -118,37 +119,52 @@ class KeePassXCProviderTests(unittest.TestCase):
             self.assertIs(self.store._auth_item(request_access=True), record)
             self.assertIs(self.store._auth_item(), record)
             unlock.assert_called_once()
-        key = "dashboard.auth.account.v1"
-        record.get_secret.return_value = b""
-        self.assertIsNone(self.store.get_secret(key))
-
-        def save(value, *, content_type):
-            record.get_secret.return_value = value
-
-        record.set_secret.side_effect = save
-        self.store.put_secret(key, "example")
-        self.assertEqual(self.store.get_secret(key), "example")
-        self.assertTrue(self.store.delete_secret(key))
-        self.assertIsNone(self.store.get_secret(key))
+        record.get_attributes.return_value = {"UserName": "Owner"}
+        record.get_secret.return_value = b"first example password"
+        self.assertEqual(self.store.read_credentials(), ("Owner", b"first example password"))
+        record.get_secret.return_value = b"changed example password"
+        self.assertEqual(self.store.read_credentials()[1], b"changed example password")
+        self.store.import_legacy_account(Mock())
+        record.set_secret.assert_not_called()
 
         for directory, items in [(b"/other", [record]), (b"/home/example", [])]:
             marker.get_secret.return_value = directory
             matches[:] = items
             record.reset_mock()
-            source = Mock()
-            source.get_secret.return_value = "existing account"
             with self.assertRaises(RuntimeError):
-                self.store.get_secret(key)
+                self.store.read_credentials()
             with self.assertRaises(RuntimeError):
-                self.store.put_secret(key, "replacement")
-            with self.assertRaises(RuntimeError):
-                self.store.delete_secret(key)
-            with self.assertRaises(RuntimeError):
-                self.store.migrate_secret_from(source, key)
-            source.delete_secret.assert_not_called()
+                self.store.import_legacy_account(Mock())
             record.get_secret.assert_not_called()
             record.set_secret.assert_not_called()
             coll.create_item.assert_not_called()
+
+    def test_legacy_mfa_record_is_imported_once_and_never_replaces_a_conflict(self):
+        from JARVIS_CLI_AUTHENTICATION.jarvis_auth import _hash_password, _new_totp_secret
+        from jarvis_vault import ConversationVault
+        from tempfile import TemporaryDirectory
+
+        data = {"version": 1, "username": "owner", "password_hash": _hash_password("example old password"),
+                "phone_number": "+15551234567", "totp_secret": _new_totp_secret(),
+                "totp_last_counter": -1, "recovery_code_hashes": []}
+        item = Mock()
+        item.get_secret.return_value = json.dumps(data).encode()
+        self.store._lock = threading.RLock()
+        self.store._auth_item = Mock(return_value=item)
+        with TemporaryDirectory() as directory:
+            vault = ConversationVault(directory)
+            vault.initialize("example archive passphrase")
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Verified the legacy MFA record"):
+                    self.store.import_legacy_account(vault)
+            key = "dashboard.auth.account.v1"
+            self.assertEqual(json.loads(vault.get_secret(key)), data)
+            modified = dict(data, totp_last_counter=42)
+            vault.put_secret(key, json.dumps(modified))
+            with self.assertRaisesRegex(RuntimeError, "differ"):
+                self.store.import_legacy_account(vault)
+            self.assertEqual(json.loads(vault.get_secret(key)), modified)
+        item.set_secret.assert_not_called()
 
     def test_public_status_and_invalid_setup_never_open_a_desktop_secret_prompt(self):
         vault = Mock()

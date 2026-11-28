@@ -678,6 +678,17 @@ class ConversationVault:
             secrets_map[name] = value
             self._write_secrets(secrets_map)
 
+    def put_secret_if_absent(self, name, value):
+        """Import a legacy account without replacing an existing record."""
+        if name != "dashboard.auth.account.v1" or not isinstance(value, str) or len(value) > 16_384:
+            raise ValueError("Invalid legacy dashboard account.")
+        with self._exclusive_lock():
+            self._require_key()
+            secrets_map = self._read_secrets()
+            if name not in secrets_map:
+                secrets_map[name] = value
+                self._write_secrets(secrets_map)
+
     def get_secret(self, name):
         if not isinstance(name, str):
             raise ValueError("Secret name must be text.")
