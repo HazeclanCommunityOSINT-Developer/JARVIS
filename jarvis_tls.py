@@ -209,13 +209,28 @@ def _dns_match(pattern, host):
             and host.count(".") == pattern.count("."))
 
 
+def _shared_host_warning(host):
+    """Browsers scope cookies to a host name, not a port, so these origins share them."""
+    if host != "localhost" and _canonical_ipv4(host) is None:
+        return None
+    return (
+        f"the session cookie for {host} is also sent to every other web service on {host}, "
+        "whatever its port, so one of them could reuse a signed-in session. Use a dedicated "
+        "host name instead (add it to /etc/hosts, then run "
+        "./bin/python jarvis_tls.py init --force --host NAME).")
+
+
 def startup_warnings(config, now=None):
     """Non-fatal problems worth printing when the listener starts."""
     warnings = []
+    host = _origin_host(config["origin"])
     if not ipaddress.IPv4Address(config["bind"]).is_loopback:
         warnings.append(
             f"the HTTPS sign-in listener accepts connections from other devices "
             f"({config['bind']}:{config['port']}). Restrict it with a firewall.")
+    shared = _shared_host_warning(host)
+    if shared:
+        warnings.append(shared)
     try:
         info = describe_certificate(config["certificate"])
     except Exception:  # Advisory only: a certificate we cannot summarize must not block startup.
@@ -226,7 +241,6 @@ def startup_warnings(config, now=None):
         warnings.append(f"the TLS certificate expired on {info['not_after']:%Y-%m-%d}.")
     elif remaining < datetime.timedelta(days=EXPIRY_WARNING_DAYS):
         warnings.append(f"the TLS certificate expires in {remaining.days + 1} day(s).")
-    host = _origin_host(config["origin"])
     covered = (host in info["ip_addresses"] if _canonical_ipv4(host)
                else any(_dns_match(name, host) for name in info["dns_names"]))
     if not covered:
@@ -341,6 +355,9 @@ def _init(args):
     print(f"SHA-256 fingerprint: {info['sha256']}")
     print(f"Restart JARVIS, open {origin}/ and check that the browser shows this "
           "fingerprint before you trust the certificate.")
+    shared = _shared_host_warning(_origin_host(origin))
+    if shared:
+        print(f"Warning: {shared}")
     return 0
 
 

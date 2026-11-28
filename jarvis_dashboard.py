@@ -2229,6 +2229,26 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_body(status, body, "application/json; charset=utf-8", headers)
 
+    def _report_failure(self, status, exc):
+        """Explain an internal failure only to a signed-in session.
+
+        Vault, KeePassXC and Twilio errors describe this computer's state, so anyone
+        who has not signed in gets a fixed message and the detail stays in the terminal.
+        """
+        try:
+            signed_in = self._is_authenticated()
+        except Exception:
+            signed_in = False
+        if signed_in:
+            self._json_response(status, {"error": str(exc)})
+            return
+        print(f"[dashboard] Request from a caller who is not signed in failed: {exc!r}")
+        if isinstance(exc, TypeError):
+            self._json_response(400, {"error": "The request contained an invalid value."})
+        else:
+            self._json_response(503, {
+                "error": "JARVIS could not complete that request. See the JARVIS terminal for details."})
+
     def _session_token(self):
         cookie = SimpleCookie()
         try:
@@ -2557,15 +2577,18 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             if exc.code:
                 payload["code"] = exc.code
             self._json_response(exc.status, payload)
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (ValueError, json.JSONDecodeError) as exc:
             self._json_response(400, {"error": str(exc)})
-        except RuntimeError as exc:
-            self._json_response(409, {"error": str(exc)})
-        except PermissionError as exc:
-            self._json_response(403, {"error": str(exc)})
+        except (TypeError, RuntimeError) as exc:
+            self._report_failure(400 if isinstance(exc, TypeError) else 409, exc)
         except OSError as exc:
-            print(f"[dashboard] Control operation failed: {type(exc).__name__}: {exc}")
-            self._json_response(500, {"error": "The requested change could not be saved or completed."})
+            # PermissionError("text") is a refusal raised by JARVIS. One carrying an errno is a
+            # file-system failure whose text names a path, so it is masked like any OSError.
+            if isinstance(exc, PermissionError) and exc.errno is None:
+                self._report_failure(403, exc)
+            else:
+                print(f"[dashboard] Control operation failed: {type(exc).__name__}: {exc}")
+                self._json_response(500, {"error": "The requested change could not be saved or completed."})
         except Exception as exc:
             print(f"[dashboard] Control operation failed: {type(exc).__name__}: {exc}")
             self._json_response(500, {"error": "The dashboard could not complete that request."})

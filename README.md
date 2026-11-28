@@ -137,6 +137,12 @@ Create a self-signed certificate and the settings file. This needs the
 ./bin/python jarvis_tls.py status
 ```
 
+Choose a host name that only JARVIS uses and make it resolve to this computer;
+for a name that is not in DNS, add `127.0.0.1 jarvis.example.org` to
+`/etc/hosts`. Without `--host`, `init` uses `localhost`. That works, but `init`,
+`status`, and JARVIS startup then warn that other web services on `localhost`
+share the session cookie (see the limits below).
+
 Restart JARVIS and open `https://jarvis.example.org:8769/`. A self-signed
 certificate makes the browser warn: compare the SHA-256 fingerprint it shows
 with the one `init` printed before you accept it. `init` takes `--host` and
@@ -174,11 +180,14 @@ Keep these limits in mind:
   handshake 10 seconds in total, but a client that sends its HTTP request very
   slowly can keep a connection, and its slot, open for as long as it keeps
   sending. Restrict the port with a firewall.
-- Browsers share cookies between ports on the same host name. Other web
-  services on `localhost` (or on whatever host name you choose) can therefore see
-  the HttpOnly session cookie; it is origin-bound and expires after 8 hours. If
-  you run other web servers on this computer, give the HTTPS site a dedicated
-  host name instead of `localhost`.
+- Browsers share cookies between ports on the same host name. If the origin is
+  `localhost` or an IP address, any other web service on that host receives the
+  HttpOnly session cookie and could replay it to this listener until it expires
+  after 8 hours. It could then reach only what this listener serves (`/api/state`
+  and the camera). A cookie cannot be limited to one port, so the fix is a
+  dedicated host name: `init`, `status`, and JARVIS startup warn for
+  `localhost` and IP-address origins. To switch, add the name to `/etc/hosts`,
+  run `./bin/python jarvis_tls.py init --force --host NAME`, and restart JARVIS.
 - The listener does not send `Strict-Transport-Security`. HSTS covers a host
   name on every port and would also upgrade `http://localhost:8766`.
 - Its origin must differ from every origin in `dashboard-origins.json`.
@@ -332,6 +341,13 @@ Phone-number takeover or call interception can still defeat this factor; protect
 the verified account phone and its voicemail. PSTN verification is a restricted method in
 current NIST guidance, so this design should not be treated as phishing-resistant
 or equivalent to a hardware security key. The dashboard remains bound to localhost.
+
+When a sign-in request fails because of this computer's state, such as a locked
+vault or an unavailable KeePassXC Secret Service, anyone who has not signed in
+sees only "JARVIS could not complete that request. See the JARVIS terminal for
+details." and the reason is printed in the JARVIS terminal. Signed-in sessions
+still see the reason, except for file-system errors, which never show a path in
+the browser. Rejections such as a wrong password or UID are unchanged.
 
 In Account security, changing the password or authenticator requires the current
 password, a current TOTP or recovery code, and a voice code to the current

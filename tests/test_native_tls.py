@@ -324,7 +324,9 @@ class CertificateTests(TempDirectoryCase):
         jarvis_tls.build_context(settings)
 
     def test_startup_warnings(self):
-        settings, _ = tls_files(self.folder, days=30)
+        settings, _ = tls_files(
+            self.folder, ("jarvis.example.org",), ("127.0.0.1",), days=30,
+            origin="https://jarvis.example.org:8769")
         self.assertEqual(jarvis_tls.startup_warnings(settings), [])
         lan = {**settings, "bind": "0.0.0.0"}
         self.assertIn("other devices", " ".join(jarvis_tls.startup_warnings(lan)))
@@ -332,9 +334,31 @@ class CertificateTests(TempDirectoryCase):
         self.assertIn("expires in", " ".join(jarvis_tls.startup_warnings(settings, now=soon)))
         late = datetime.now(timezone.utc) + timedelta(days=31)
         self.assertIn("expired", " ".join(jarvis_tls.startup_warnings(settings, now=late)))
-        elsewhere = {**settings, "origin": "https://jarvis.example.org"}
-        self.assertIn("does not list jarvis.example.org",
+        elsewhere = {**settings, "origin": "https://other.example.org"}
+        self.assertIn("does not list other.example.org",
                       " ".join(jarvis_tls.startup_warnings(elsewhere)))
+
+    def test_origins_that_share_cookies_with_other_local_services_are_flagged(self):
+        settings, _ = tls_files(
+            self.folder, ("localhost", "jarvis.example.org"), ("127.0.0.1", "192.168.1.20"))
+        for origin, host, flagged in (
+                ("https://localhost:8769", "localhost", True),
+                ("https://127.0.0.1:8769", "127.0.0.1", True),
+                ("https://192.168.1.20", "192.168.1.20", True),
+                ("https://jarvis.example.org:8769", None, False)):
+            with self.subTest(origin=origin):
+                warnings = jarvis_tls.startup_warnings({**settings, "origin": origin})
+                cookie = [warning for warning in warnings if "session cookie" in warning]
+                self.assertEqual(bool(cookie), flagged, warnings)
+                if flagged:
+                    self.assertIn(f"cookie for {host} is also sent to every other web service", cookie[0])
+                    self.assertIn("whatever its port", cookie[0])
+                    self.assertIn("dedicated host name", cookie[0])
+                    self.assertIn("init --force --host NAME", cookie[0])
+        unreadable = {**settings, "origin": "https://localhost:8769",
+                      "certificate": str(self.folder / "missing.crt")}
+        self.assertTrue(any("session cookie" in warning
+                            for warning in jarvis_tls.startup_warnings(unreadable)))
 
     def test_certificate_names_are_matched_like_a_browser_would(self):
         settings, _ = tls_files(
@@ -346,7 +370,8 @@ class CertificateTests(TempDirectoryCase):
                 ("https://other.lan", False)):
             with self.subTest(origin=origin):
                 warnings = jarvis_tls.startup_warnings({**settings, "origin": origin})
-                self.assertEqual(not warnings, covered, warnings)
+                unlisted = [warning for warning in warnings if "does not list" in warning]
+                self.assertEqual(not unlisted, covered, warnings)
 
 
 class NativeTlsIngressTests(unittest.TestCase):
@@ -568,6 +593,23 @@ class NativeTlsServerTests(TempDirectoryCase):
             self.assertIn(flag, cookie)
         self.assertNotIn("Domain", cookie)
 
+    def test_vault_failures_are_logged_for_the_owner_and_never_sent_to_the_browser(self):
+        class LockedVault:
+            def get_secret(self, name):
+                raise RuntimeError("The vault is locked; unlock it at JARVIS startup first.")
+
+        healthy_vault = self.manager.vault
+        self.manager.vault = LockedVault()
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            response, body = self.post_json("/api/auth/login/uid", {"uid": self.manager.startup_uid})
+        self.assertEqual(response.status, 503)
+        self.assertEqual(body, {
+            "error": "JARVIS could not complete that request. See the JARVIS terminal for details."})
+        self.assertIn("The vault is locked", log.getvalue())
+        self.manager.vault = healthy_vault
+        response, _ = self.post_json("/api/auth/login/uid", {"uid": self.manager.startup_uid})
+        self.assertEqual(response.status, 200)
+
     def test_session_cookie_unlocks_state_and_logout_revokes_it(self):
         self.assertEqual(self.request("/api/state")[0].status, 401)
         cookie = self.sign_in()
@@ -784,6 +826,7 @@ class StartDashboardTlsTests(TempDirectoryCase):
         secure = servers[1]
         self.assertEqual((secure.role, secure.server_address[0]), ("dashboard", "127.0.0.1"))
         self.assertIn("HTTPS sign-in: https://localhost:8769/", output)
+        self.assertIn("[dashboard] Warning: the session cookie for localhost is also sent", output)
         secure.origins["dashboard"] = f"https://localhost:{secure.server_port}"
         connection = HTTPSConnection(
             "localhost", secure.server_port, timeout=5,
@@ -801,6 +844,14 @@ class StartDashboardTlsTests(TempDirectoryCase):
             self.assertIn(b'data-site="local"', response.read())
         finally:
             plain.close()
+
+    def test_a_dedicated_host_name_starts_without_the_shared_cookie_warning(self):
+        settings, _ = tls_files(
+            self.folder, ("jarvis.example.org",), (), origin="https://jarvis.example.org:8769")
+        settings["port"] = 0
+        output = self.start(settings)
+        self.assertIn("HTTPS sign-in: https://jarvis.example.org:8769/", output)
+        self.assertNotIn("session cookie", output)
 
     def test_tunnel_origins_stay_linked_but_the_dashboard_origin_is_the_https_one(self):
         tunnels = {"account": "https://account.example.test", "dashboard": "https://t.example.test"}
@@ -890,6 +941,20 @@ class TlsCommandTests(TempDirectoryCase):
         info = jarvis_tls.describe_certificate(settings["certificate"])
         self.assertEqual((info["dns_names"], info["ip_addresses"]), (["localhost"], ["127.0.0.1"]))
         self.assertNotIn('"bind"', Path(jarvis_tls.CONFIG_PATH).read_text())
+
+    def test_init_and_status_flag_origins_that_share_cookies_with_other_local_services(self):
+        code, out, err = self.run_main("init")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Warning: the session cookie for localhost is also sent", out)
+        self.assertIn("init --force --host NAME", out)
+        self.assertIn("Warning: the session cookie for localhost", self.run_main("status")[1])
+        code, out, _ = self.run_main("init", "--force", "--ip", "192.168.1.20")
+        self.assertEqual(code, 0)
+        self.assertIn("Warning: the session cookie for 192.168.1.20", out)
+        code, out, _ = self.run_main("init", "--force", "--host", "jarvis.example.org")
+        self.assertEqual(code, 0)
+        self.assertNotIn("Warning", out)
+        self.assertNotIn("Warning", self.run_main("status")[1])
 
     def test_host_names_are_normalized_to_lowercase(self):
         self.assertEqual(self.run_main("init", "--host", "Jarvis.Example.ORG")[0], 0)

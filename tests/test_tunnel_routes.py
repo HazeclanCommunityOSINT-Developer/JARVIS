@@ -1,12 +1,15 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from email.message import Message
 from http.client import HTTPConnection
+import io
+import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from JARVIS_CLI_AUTHENTICATION.jarvis_auth import AuthenticationError
 import jarvis_dashboard as dashboard
 from jarvis_ingress import browser_site, load_origins
 
@@ -131,3 +134,141 @@ class TunnelRoutesTests(unittest.TestCase):
             cookie = dict(headers)["Set-Cookie"].split(";", 1)[0]
             self.assertEqual(request(debug, "debug", "/api/debug", cookie=cookie)[0], 200)
             health.assert_called_once_with(include_private=False)
+
+
+class FailureDisclosureTests(unittest.TestCase):
+    TOKEN = "C" * 43
+    FIXED = "JARVIS could not complete that request. See the JARVIS terminal for details."
+    MASKED = "The requested change could not be saved or completed."
+    VAULT_LOCKED = RuntimeError("The vault is locked; unlock it at JARVIS startup first.")
+    KEEPASS = RuntimeError("Secret Service is not available. Start KeePassXC at /run/user/1000/bus.")
+    INTERNAL_DETAIL = ("vault", "keepassxc", "secret service", "/home/", "/run/user", "subscriptable")
+
+    def post(self, port, role, path, cookie=None):
+        with redirect_stdout(io.StringIO()) as log:
+            status, _, body = request(port, role, path, "POST", cookie)
+        return status, json.loads(body)["error"], log.getvalue()
+
+    def post_local(self, port, path):
+        headers = {"Host": "127.0.0.1:8766", "Origin": "http://127.0.0.1:8766",
+                   "Content-Type": "application/json"}
+        with redirect_stdout(io.StringIO()) as log:
+            connection = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                connection.request("POST", path, body=b"{}", headers=headers)
+                response = connection.getresponse()
+                body = response.read()
+            finally:
+                connection.close()
+        return response.status, json.loads(body)["error"], log.getvalue()
+
+    def sign_in(self, port, role, manager):
+        manager.verify_login_voice.return_value = {"session_token": self.TOKEN}
+        manager.is_authenticated.side_effect = lambda value: value == self.TOKEN
+        _, headers, _ = request(port, role, "/api/auth/login/voice", "POST")
+        return dict(headers)["Set-Cookie"].split(";", 1)[0]
+
+    def assertNoInternalDetail(self, message):
+        for fragment in self.INTERNAL_DETAIL:
+            self.assertNotIn(fragment, message.lower())
+
+    def test_callers_who_are_not_signed_in_get_a_fixed_message_and_the_detail_is_logged(self):
+        refusal = PermissionError("Terminal access is only available from this computer.")
+        for failure, status, message in (
+                (self.VAULT_LOCKED, 503, self.FIXED),
+                (self.KEEPASS, 503, self.FIXED),
+                (refusal, 503, self.FIXED),
+                (TypeError("'int' object is not subscriptable"), 400,
+                 "The request contained an invalid value.")):
+            for role in ("dashboard", "account"):
+                with self.subTest(failure=failure, role=role):
+                    manager = Mock()
+                    manager.begin_login_uid.side_effect = failure
+                    with listener(role) as port, patch.object(dashboard, "_auth_manager", manager):
+                        got_status, got_message, log = self.post(port, role, "/api/auth/login/uid")
+                    self.assertEqual((got_status, got_message), (status, message))
+                    self.assertNoInternalDetail(got_message)
+                    self.assertIn("not signed in", log)
+                    self.assertIn(repr(failure), log)
+
+    def test_every_sign_in_step_hides_vault_failures_from_callers_who_are_not_signed_in(self):
+        for path, method in (
+                ("/api/auth/login/uid", "begin_login_uid"),
+                ("/api/auth/login/password", "begin_login"),
+                ("/api/auth/login/totp", "verify_login_totp"),
+                ("/api/auth/login/resend-voice", "send_login_voice_code"),
+                ("/api/auth/login/voice", "verify_login_voice")):
+            with self.subTest(path=path):
+                manager = Mock()
+                getattr(manager, method).side_effect = self.VAULT_LOCKED
+                with listener("dashboard") as port, patch.object(dashboard, "_auth_manager", manager):
+                    status, message, log = self.post(port, "dashboard", path)
+                self.assertEqual((status, message), (503, self.FIXED))
+                self.assertIn(repr(self.VAULT_LOCKED), log)
+
+    def test_the_local_site_also_gets_the_fixed_message_when_not_signed_in(self):
+        manager = Mock()
+        manager.begin_login_uid.side_effect = self.KEEPASS
+        with listener("dashboard") as port, patch.object(dashboard, "_auth_manager", manager):
+            status, message, log = self.post_local(port, "/api/auth/login/uid")
+        self.assertEqual((status, message), (503, self.FIXED))
+        self.assertIn(repr(self.KEEPASS), log)
+
+    def test_a_signed_in_owner_still_sees_the_detail(self):
+        manager = Mock()
+        refusal = PermissionError("Terminal access is only available from this computer.")
+        with listener("account") as port, patch.object(dashboard, "_auth_manager", manager):
+            cookie = self.sign_in(port, "account", manager)
+            for failure, status in (
+                    (self.VAULT_LOCKED, 409), (refusal, 403),
+                    (TypeError("'int' object is not subscriptable"), 400)):
+                with self.subTest(failure=failure):
+                    manager.begin_account_change.side_effect = failure
+                    got_status, got_message, _ = self.post(
+                        port, "account", "/api/auth/security/start", cookie)
+                    self.assertEqual((got_status, got_message), (status, str(failure)))
+            manager.begin_account_change.reset_mock()
+            status, message, _ = self.post(port, "account", "/api/auth/security/start")
+            self.assertEqual((status, message), (401, "Sign in to change account security."))
+            manager.begin_account_change.assert_not_called()
+
+    def test_a_failing_session_check_is_treated_as_not_signed_in(self):
+        manager = Mock()
+        with listener("dashboard") as port, patch.object(dashboard, "_auth_manager", manager):
+            cookie = self.sign_in(port, "dashboard", manager)
+            manager.is_authenticated.side_effect = RuntimeError("session store unavailable")
+            manager.begin_login_uid.side_effect = self.VAULT_LOCKED
+            status, message, log = self.post(port, "dashboard", "/api/auth/login/uid", cookie)
+        self.assertEqual((status, message), (503, self.FIXED))
+        self.assertIn(repr(self.VAULT_LOCKED), log)
+
+    def test_file_system_failures_never_name_a_path_even_to_a_signed_in_owner(self):
+        manager = Mock()
+        with listener("account") as port, patch.object(dashboard, "_auth_manager", manager):
+            cookie = self.sign_in(port, "account", manager)
+            for failure in (
+                    PermissionError(13, "Permission denied", "/home/example/.config/jarvis/vault/key"),
+                    OSError(28, "No space left on device", "/home/example/.config/jarvis/account.json")):
+                manager.begin_login_uid.side_effect = failure
+                manager.begin_account_change.side_effect = failure
+                for path, session in (("/api/auth/login/uid", None),
+                                      ("/api/auth/security/start", cookie)):
+                    with self.subTest(failure=failure, path=path, signed_in=bool(session)):
+                        status, message, log = self.post(port, "account", path, session)
+                        self.assertEqual((status, message), (500, self.MASKED))
+                        self.assertNoInternalDetail(message)
+                        self.assertIn(failure.filename, log)
+
+    def test_validation_and_authentication_messages_are_unchanged(self):
+        rule = "Username must be 3-32 letters, numbers, dots, dashes or underscores."
+        manager = Mock()
+        manager.begin_setup.side_effect = ValueError(rule)
+        manager.begin_login_uid.side_effect = AuthenticationError(
+            "JARVIS could not place the authentication call.", 503, "voice_unavailable")
+        with listener("account") as port, patch.object(dashboard, "_auth_manager", manager):
+            self.assertEqual(self.post(port, "account", "/api/auth/setup/start")[:2], (400, rule))
+            with redirect_stdout(io.StringIO()):
+                status, _, body = request(port, "account", "/api/auth/login/uid", "POST")
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body), {
+            "error": "JARVIS could not place the authentication call.", "code": "voice_unavailable"})

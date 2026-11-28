@@ -10,7 +10,10 @@
   authenticator, and voice-code sign-in through the same authentication
   backend, and exposes only the restricted dashboard routes. Enable it with
   `./bin/python jarvis_tls.py init`; certificate and key stay under
-  `~/.config/jarvis` with strict ownership and permission checks.
+  `~/.config/jarvis` with strict ownership and permission checks. `init`,
+  `status`, and startup warn when the origin is `localhost` or an IP address,
+  because browsers share cookies between ports on the same host name; a dedicated
+  host name avoids that.
 - Added a UID step to dashboard sign-in. The authentication backend now issues
   each account a random UID at setup (existing accounts receive one on the next
   start), and the sign-in page asks for it before the password, authenticator,
@@ -46,6 +49,12 @@
 
 ### Fixed
 
+- Dashboard requests from callers who are not signed in no longer return
+  internal error text, such as "The vault is locked" or a KeePassXC Secret
+  Service message. They receive a fixed message and the reason is printed in the
+  JARVIS terminal; signed-in sessions and validation messages are unchanged.
+- File-system permission errors raised while handling a dashboard request no
+  longer put a path in the response, even for a signed-in session.
 - Hardened local recording storage and JSON configuration writes with private
   permissions, atomic replacements, symlink checks, and size validation.
 - Added stricter validation for remote owner replies so ambiguous or contradictory
