@@ -4,6 +4,18 @@
 
 ### Added
 
+- Added an optional native HTTPS sign-in listener (`jarvis_tls.py`, default
+  `https://localhost:8769/`) for use without a tunnel. It terminates TLS 1.2+
+  with forward-secret AEAD ciphers, serves the existing UID, password,
+  authenticator, and voice-code sign-in through the same authentication
+  backend, and exposes only the restricted dashboard routes. Enable it with
+  `./bin/python jarvis_tls.py init`; certificate and key stay under
+  `~/.config/jarvis` with strict ownership and permission checks.
+- Added a UID step to dashboard sign-in. The authentication backend now issues
+  each account a random UID at setup (existing accounts receive one on the next
+  start), and the sign-in page asks for it before the password, authenticator,
+  and voice-code steps. The UID is shown with the recovery codes, on the Account
+  security page, and in the terminal at startup.
 - Added Telegram-mediated assistance for inbound Twilio calls, including
   one-time expiring owner codes and conservative approve, deny, clarify,
   defer, cancel, and attention responses.
@@ -38,6 +50,10 @@
   permissions, atomic replacements, symlink checks, and size validation.
 - Added stricter validation for remote owner replies so ambiguous or contradictory
   responses are never treated as approval.
+- Telegram now fails closed: enabling the bot requires at least one allowed
+  user ID, and messages from unlisted users (including `/id`) are ignored.
+  Existing enabled configs with an empty allowlist will not start until IDs
+  are added.
 
 ## v1.2.1 — 2026-11-26
 

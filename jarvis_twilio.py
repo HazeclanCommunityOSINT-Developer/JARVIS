@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import stat
 import threading
 import tempfile
@@ -17,55 +18,157 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
 
-PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+PHONE_RE = re.compile(r"^\+[1-9][0-9]{7,14}$")
 MAX_BODY_BYTES = 16 * 1024
+MAX_CONFIG_BYTES = 64 * 1024
+WEBHOOK_SOCKET_TIMEOUT_SECONDS = 10
+MAX_WEBHOOK_CONNECTIONS = 32
 MAX_LOCATION_ENTRIES = 200
 MAP_URL_RE = re.compile(r"https://[^\s<>]+", re.IGNORECASE)
 WEBHOOK_BIND_HOSTS = {
     "loopback": "127.0.0.1",
     "all_interfaces": "0.0.0.0",
 }
+
+
+class _WebhookServer(ThreadingHTTPServer):
+    """Keep slow or excessive webhook clients from creating unbounded threads."""
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._connection_slots = threading.BoundedSemaphore(MAX_WEBHOOK_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 WEBHOOK_PORT = 8767
 TWILIO_SAY_VOICE = "Polly.Brian"
 VOICE_WAIT_INTERVAL_SECONDS = 10
 VOICE_MAX_WAIT_SECONDS = 180
+AUTH_VOICE_TICKET_TTL_SECONDS = 180
+AUTH_VOICE_TICKET_RE = re.compile(r"/twilio/authentication/([A-Za-z0-9_-]{43})")
 
 
 def _phone(value):
     return isinstance(value, str) and PHONE_RE.fullmatch(value) is not None
 
 
+def _validated_content_length(headers, maximum):
+    """Reject ambiguous or unsupported webhook request-body framing."""
+    if headers.get_all("Transfer-Encoding", []):
+        return None
+    values = headers.get_all("Content-Length", [])
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,5}", values[0]):
+        return None
+    length = int(values[0])
+    return length if 1 <= length <= maximum else None
+
+
+def _json_object_no_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON fields are not accepted.")
+        result[key] = value
+    return result
+
+
 class TwilioBridge:
     def __init__(self, config_path, on_message, on_event=None, on_call_end=None):
-        self.config_path = config_path
+        self.config_path = os.path.abspath(os.path.expanduser(config_path))
         self.on_message = on_message
         self.on_event = on_event or (lambda _kind, _detail: None)
         self.on_call_end = on_call_end or (lambda _call_id: None)
         self._lock = threading.RLock()
         self._config = self._load_config()
         self._locations_path = os.path.join(
-            os.path.dirname(config_path) or ".", "twilio_locations.json")
+            os.path.dirname(self.config_path) or ".", "twilio_locations.json")
         self._locations_lock = threading.Lock()
         self._server = None
         self._thread = None
         self._voice_histories = {}
         self._voice_jobs = {}
+        self._auth_voice_tickets = {}
         self._message_lock = threading.Lock()
         self._seen_messages = set()
         self._seen_message_order = []
 
-    def _load_config(self):
+    @staticmethod
+    def _ensure_private_directory(directory, create=False):
+        path = os.path.abspath(os.path.expanduser(directory))
+        if create:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
         try:
-            if os.name == "posix" and os.path.exists(self.config_path):
-                permissions = stat.S_IMODE(os.stat(self.config_path).st_mode)
-                if permissions & 0o077:
-                    raise RuntimeError("Twilio config is readable by other users; run chmod 600 on it.")
-            with open(self.config_path, encoding="utf-8") as config_file:
-                config = json.load(config_file)
+            descriptor = os.open(path, flags)
         except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RuntimeError("Twilio config directory is unavailable or unsafe.") from exc
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise RuntimeError("Twilio config directory must be owned by this user.")
+            os.fchmod(descriptor, 0o700)
+            return descriptor
+        except Exception:
+            os.close(descriptor)
+            raise
+
+    def _load_config(self):
+        directory = os.path.dirname(os.path.abspath(self.config_path)) or "."
+        directory_fd = self._ensure_private_directory(directory)
+        if directory_fd is None:
             return self._defaults()
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"Could not read Twilio config: {exc}") from exc
+        try:
+            flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            try:
+                descriptor = os.open(self.config_path, flags)
+            except FileNotFoundError:
+                return self._defaults()
+            except OSError as exc:
+                raise RuntimeError("Twilio config is unavailable or unsafe.") from exc
+            try:
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) & 0o077
+                        or info.st_size > MAX_CONFIG_BYTES):
+                    raise RuntimeError(
+                        "Twilio config must be a bounded, owner-only regular file with no hard links.")
+                with os.fdopen(descriptor, "r", encoding="utf-8") as config_file:
+                    descriptor = -1
+                    config = json.load(
+                        config_file, object_pairs_hook=_json_object_no_duplicates)
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise RuntimeError("Could not read Twilio config.") from exc
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+        finally:
+            os.close(directory_fd)
         if not isinstance(config, dict):
             raise RuntimeError("Twilio config must contain a JSON object.")
         try:
@@ -176,38 +279,77 @@ class TwilioBridge:
             candidate["auth_token"] = self._config.get("auth_token", "")
         candidate = self._validate(candidate)
         directory = os.path.dirname(self.config_path) or "."
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(
-            prefix=".twilio.", suffix=".tmp", dir=directory)
+        directory_fd = self._ensure_private_directory(directory, create=True)
+        if directory_fd is None:
+            raise RuntimeError("Twilio config directory could not be secured.")
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as config_file:
-                json.dump(candidate, config_file, indent=2)
-                config_file.flush()
-                os.fsync(config_file.fileno())
-            os.replace(temporary, self.config_path)
+            fd, temporary = tempfile.mkstemp(
+                prefix=".twilio.", suffix=".tmp", dir=directory)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as config_file:
+                    json.dump(candidate, config_file, indent=2)
+                    config_file.flush()
+                    os.fsync(config_file.fileno())
+                os.replace(temporary, self.config_path)
+                temporary = None
+                os.fsync(directory_fd)
+            finally:
+                if temporary and os.path.exists(temporary):
+                    os.unlink(temporary)
         finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+            os.close(directory_fd)
         with self._lock:
+            previous = self._config
             self._config = candidate
+            if (previous["account_sid"] != candidate["account_sid"]
+                    or previous["auth_token"] != candidate["auth_token"]
+                    or previous["phone_number"] != candidate["phone_number"]
+                    or previous["location_owner_number"] != candidate["location_owner_number"]
+                    or previous["webhook_url"] != candidate["webhook_url"]
+                    or not candidate["enabled"] or not candidate["outbound_voice"]):
+                self._auth_voice_tickets.clear()
         self._set_webhook_running(
-            candidate["enabled"] and (candidate["inbound_sms"] or candidate["inbound_voice"]),
+            self._needs_webhook_listener(candidate),
             candidate["webhook_bind"])
         return self.settings()
 
     def start(self):
         with self._lock:
-            should_listen = (self._config["enabled"]
-                             and (self._config["inbound_sms"] or self._config["inbound_voice"]))
+            should_listen = self._needs_webhook_listener(self._config)
             bind_host = self._config["webhook_bind"]
         self._set_webhook_running(should_listen, bind_host)
+
+    def authentication_ready(self):
+        with self._lock:
+            owner_number = self._config["location_owner_number"]
+        return self.authentication_recipient_ready(owner_number)
+
+    def authentication_recipient_ready(self, recipient):
+        with self._lock:
+            config = dict(self._config)
+            listener_running = bool(self._server and self._thread and self._thread.is_alive())
+        return bool(
+            listener_running and config["enabled"] and config["outbound_voice"]
+            and config["webhook_url"] and _phone(recipient)
+            and recipient in config["allowed_numbers"]
+            and recipient not in config["blocked_numbers"]
+        )
+
+    @staticmethod
+    def _needs_webhook_listener(config):
+        inbound_enabled = config["inbound_sms"] or config["inbound_voice"]
+        authentication_callback_enabled = (
+            config["outbound_voice"] and config["allowed_numbers"]
+            and config["webhook_url"])
+        return bool(config["enabled"] and (inbound_enabled or authentication_callback_enabled))
 
     def stop(self):
         with self._lock:
             server = self._server
             self._server = None
             self._thread = None
+            self._auth_voice_tickets.clear()
         if server:
             server.shutdown()
             server.server_close()
@@ -216,19 +358,26 @@ class TwilioBridge:
         address = WEBHOOK_BIND_HOSTS[bind_host]
         with self._lock:
             current = self._server
-        if enabled and current and current.server_address[0] == address:
+            current_thread = self._thread
+        if (enabled and current and current.server_address[0] == address
+                and current_thread and current_thread.is_alive()):
             return
         if current:
             with self._lock:
                 self._server = None
                 self._thread = None
-            current.shutdown()
+            if current_thread and current_thread.is_alive():
+                current.shutdown()
             current.server_close()
         if not enabled:
             return
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(WEBHOOK_SOCKET_TIMEOUT_SECONDS)
+
             def do_POST(self):
                 bridge._handle_webhook(self)
 
@@ -236,11 +385,10 @@ class TwilioBridge:
                 return
 
         try:
-            server = ThreadingHTTPServer((address, WEBHOOK_PORT), Handler)
+            server = _WebhookServer((address, WEBHOOK_PORT), Handler)
         except OSError as exc:
             raise RuntimeError(
                 f"Could not start Twilio webhook listener on {address}:{WEBHOOK_PORT}: {exc}") from exc
-        server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever,
                                   name="jarvis-twilio-webhook", daemon=True)
         with self._lock:
@@ -275,29 +423,29 @@ class TwilioBridge:
         with self._lock:
             config = dict(self._config)
         endpoint = urllib.parse.urlsplit(handler.path).path
+        auth_ticket_match = AUTH_VOICE_TICKET_RE.fullmatch(endpoint)
         if endpoint not in {
                 "/twilio/sms", "/twilio/voice", "/twilio/voice/response",
-                "/twilio/voice/wait", "/twilio/voice/status"}:
+                "/twilio/voice/wait", "/twilio/voice/status"} and not auth_ticket_match:
             self._respond(handler, 404, "text/plain; charset=utf-8", "Not found.")
             return
-        if handler.headers.get_content_type() != "application/x-www-form-urlencoded":
+        content_types = handler.headers.get_all("Content-Type", [])
+        if (len(content_types) != 1
+                or handler.headers.get_content_type() != "application/x-www-form-urlencoded"):
             self._respond(handler, 415, "text/plain; charset=utf-8", "Unsupported media type.")
             return
-        if handler.headers.get("Transfer-Encoding"):
-            self._respond(handler, 400, "text/plain; charset=utf-8", "Invalid request.")
-            return
-        try:
-            length = int(handler.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        if length < 1 or length > MAX_BODY_BYTES:
+        length = _validated_content_length(handler.headers, MAX_BODY_BYTES)
+        if length is None:
             self._respond(handler, 400, "text/plain; charset=utf-8", "Invalid request.")
             return
         raw_body = handler.rfile.read(length)
         try:
             fields = urllib.parse.parse_qs(raw_body.decode("utf-8"), keep_blank_values=True,
-                                           strict_parsing=True)
+                                           strict_parsing=True, max_num_fields=64)
         except (UnicodeError, ValueError):
+            self._respond(handler, 400, "text/plain; charset=utf-8", "Invalid request.")
+            return
+        if any(len(values) != 1 for values in fields.values()):
             self._respond(handler, 400, "text/plain; charset=utf-8", "Invalid request.")
             return
         if not self._valid_signature(config, handler.path, fields,
@@ -326,6 +474,39 @@ class TwilioBridge:
             self._event(
                 f"Twilio voice call status {call_status} ({direction or 'unknown direction'}).")
             self._respond(handler, 204, "text/plain; charset=utf-8", "")
+            return
+        if auth_ticket_match:
+            ticket = auth_ticket_match.group(1)
+            with self._lock:
+                auth_ticket = self._auth_voice_tickets.pop(ticket, None)
+            call_id = fields.get("CallSid", [""])[0]
+            recipient = fields.get("To", [""])[0]
+            digits = fields.get("Digits", [""])[0]
+            if (auth_ticket and auth_ticket["expires"] > time.monotonic()
+                    and config["enabled"] and config["outbound_voice"]
+                    and fields.get("AccountSid", [""])[0] == config["account_sid"]
+                    and fields.get("From", [""])[0] == config["phone_number"]
+                    and recipient == auth_ticket["recipient"]
+                    and recipient in config["allowed_numbers"]
+                    and recipient not in config["blocked_numbers"]
+                    and digits == "1"
+                    and call_id == auth_ticket.get("call_sid")
+                    and re.fullmatch(r"CA[0-9a-fA-F]{32}", call_id)):
+                spoken_code = " ".join(auth_ticket["code"])
+                response = (
+                    "<Response>" + _say(
+                        f"Your JARVIS verification code is {spoken_code}. "
+                        "Enter it in the local dashboard now.") + "<Hangup/></Response>"
+                )
+                self._event("Delivered a voice authentication code after keypad confirmation.")
+            else:
+                response = (
+                    "<Response>" + _say(
+                        "No verification code was delivered. Please request another call.")
+                    + "<Hangup/></Response>"
+                )
+                self._event("Ended a voice authentication call without delivering its code.")
+            self._respond(handler, 200, "text/xml; charset=utf-8", response)
             return
         sender = fields.get("From", [""])[0]
         if not config["enabled"] or not _phone(sender):
@@ -592,14 +773,34 @@ class TwilioBridge:
         if not signature or not config["auth_token"] or not config["webhook_url"]:
             return False
         url = config["webhook_url"].rstrip("/") + request_path
-        material = [url]
-        for key in sorted(fields):
-            for value in sorted(fields[key]):
-                material.extend((key, value))
-        expected = base64.b64encode(hmac.new(
-            config["auth_token"].encode("utf-8"),
-            "".join(material).encode("utf-8"), hashlib.sha1).digest()).decode("ascii")
-        return hmac.compare_digest(expected, signature)
+        parsed_url = urllib.parse.urlsplit(url)
+        urls = {url}
+        try:
+            port = parsed_url.port
+        except ValueError:
+            return False
+        if port is None:
+            default_port = 443 if parsed_url.scheme == "https" else 80
+            urls.add(urllib.parse.urlunsplit(parsed_url._replace(
+                netloc=f"{parsed_url.netloc}:{default_port}")))
+        else:
+            hostname = parsed_url.hostname
+            if hostname is None:
+                return False
+            hostname = f"[{hostname}]" if ":" in hostname else hostname
+            urls.add(urllib.parse.urlunsplit(parsed_url._replace(netloc=hostname)))
+
+        valid = False
+        for candidate_url in urls:
+            material = [candidate_url]
+            for key in sorted(fields):
+                for value in sorted(fields[key]):
+                    material.extend((key, value))
+            expected = base64.b64encode(hmac.new(
+                config["auth_token"].encode("utf-8"),
+                "".join(material).encode("utf-8"), hashlib.sha1).digest()).decode("ascii")
+            valid |= hmac.compare_digest(expected, signature)
+        return valid
 
     def _api(self, endpoint, fields, notify_errors=True):
         with self._lock:
@@ -699,6 +900,78 @@ class TwilioBridge:
         self._api("Calls.json", fields)
         self._event("Started an outbound voice call to an allowlisted number.")
         return "Voice call started."
+
+    def send_authentication_code(self, recipient, code, purpose):
+        """Place a fixed-content OTP call to an explicitly allowed account number."""
+        with self._lock:
+            config = dict(self._config)
+        if not config["enabled"] or not config["outbound_voice"]:
+            raise RuntimeError("Outbound voice calls are disabled in Twilio settings.")
+        if not config["webhook_url"]:
+            raise RuntimeError("Set a public HTTPS Twilio webhook origin for authentication calls.")
+        if not _phone(recipient):
+            raise ValueError("Authentication calls require a valid E.164 number.")
+        prompts = {
+            "account setup": "JARVIS account setup",
+            "dashboard sign-in": "JARVIS dashboard sign-in",
+            "account security change": "JARVIS account security change",
+            "phone rebind": "JARVIS security phone verification",
+            "phone recovery": "JARVIS account recovery",
+        }
+        if purpose not in prompts:
+            raise ValueError("Choose a supported authentication call purpose.")
+        if (recipient not in config["allowed_numbers"]
+                or recipient in config["blocked_numbers"]
+                or (purpose == "account setup"
+                    and recipient != config["location_owner_number"])):
+            raise ValueError("Authentication calls require an allowlisted, unblocked number.")
+        if not re.fullmatch(r"[0-9]{6}", str(code or "")):
+            raise ValueError("Authentication code must contain six digits.")
+        ticket = secrets.token_urlsafe(32)
+        with self._lock:
+            now = time.monotonic()
+            self._auth_voice_tickets = {
+                key: value for key, value in self._auth_voice_tickets.items()
+                if value["expires"] > now
+            }
+            if len(self._auth_voice_tickets) >= 32:
+                raise RuntimeError("Too many pending authentication calls.")
+            self._auth_voice_tickets[ticket] = {
+                "code": code, "recipient": recipient, "call_sid": None,
+                "expires": now + AUTH_VOICE_TICKET_TTL_SECONDS,
+            }
+        callback = escape(
+            f"{config['webhook_url'].rstrip('/')}/twilio/authentication/{ticket}",
+            {'"': "&quot;", "'": "&apos;"},
+        )
+        intro = _say(
+            f"This is a {prompts[purpose]} verification call. "
+            "To hear your one-time code, press 1 now."
+        )
+        twiml = (
+            '<Response><Gather input="dtmf" numDigits="1" timeout="8" '
+            'actionOnEmptyResult="true" method="POST" '
+            f'action="{callback}">{intro}</Gather><Hangup/></Response>'
+        )
+        try:
+            call = self._api("Calls.json", {
+                "From": config["phone_number"], "To": recipient,
+                "Twiml": twiml,
+            }, notify_errors=False)
+            call_sid = call.get("sid") if isinstance(call, dict) else None
+            if not isinstance(call_sid, str) or not re.fullmatch(r"CA[0-9a-fA-F]{32}", call_sid):
+                raise RuntimeError("Twilio returned an invalid authentication call reference.")
+            with self._lock:
+                pending = self._auth_voice_tickets.get(ticket)
+                if pending is None:
+                    raise RuntimeError("Authentication call expired before it could be verified.")
+                pending["call_sid"] = call_sid
+        except Exception:
+            with self._lock:
+                self._auth_voice_tickets.pop(ticket, None)
+            raise
+        self._event(f"Started a keypad-gated {purpose} voice authentication call.")
+        return "Authentication call started."
 
 
 def _xml_text(value):

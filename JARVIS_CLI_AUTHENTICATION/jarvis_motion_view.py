@@ -10,6 +10,7 @@ import base64
 import configparser
 import datetime
 import glob
+import ipaddress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -41,7 +42,7 @@ MOTION_BASE_URL = "http://127.0.0.1:8080"  # Motion web control, local machine o
 MOTION_STREAM_URL = "http://127.0.0.1:8081"  # Motion live stream; adjust if stream_port differs
 MOTION_CAMERA_ID = 0  # Motion camera ID 0 controls all cameras
 MOTION_ALERT_HOST = "127.0.0.1"  # event receiver is local-only
-MOTION_ALERT_PORT = 8765
+MOTION_ALERT_PORT = 8768  # port 8765 serves dashboard account control
 MOTION_ALERT_COOLDOWN = 180  # seconds between spoken/desktop alerts
 SAMPLE_RATE = 16000
 MAX_HISTORY = 6           # recent messages kept; small history = fast + low RAM
@@ -230,7 +231,7 @@ def sh(*cmd):
 # the exact command and waits for you to type y. The block list is a best-effort
 # backstop, NOT the security boundary: your confirmation is.
 SAFE_CMDS = {"ls", "pwd", "df", "free", "uptime", "whoami", "date", "uname",
-             "lsblk", "ps", "head", "tail", "wc", "cat", "du", "nproc", "hostname"}
+             "lsblk", "wc", "du", "nproc", "hostname"}
 NEVER = re.compile(
     r"\bsudo\b|\bpkexec\b|\bmkfs|\bdd\s|:\(\)\s*\{|>\s*/dev/(sd|nvme)"
     r"|rm\s+(?:-\S+\s+)*(/|~|\$HOME)/?\*?(\s|$)|\b(shutdown|reboot|poweroff)\b",
@@ -810,6 +811,22 @@ def _motion_alert_worker():
 
 class _MotionEventHandler(BaseHTTPRequestHandler):
     def do_POST(self):
+        try:
+            client = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            client = None
+        allowed_hosts = {
+            f"localhost:{MOTION_ALERT_PORT}",
+            f"127.0.0.1:{MOTION_ALERT_PORT}",
+            f"[::1]:{MOTION_ALERT_PORT}",
+        }
+        origin = self.headers.get("Origin")
+        allowed_origins = {f"http://{host}" for host in allowed_hosts}
+        if (not client or not client.is_loopback
+                or self.headers.get("Host", "").casefold() not in allowed_hosts
+                or (origin and origin.casefold() not in allowed_origins)):
+            self.send_error(403, "Local motion requests only")
+            return
         if self.path != "/motion-event":
             self.send_error(404)
             return

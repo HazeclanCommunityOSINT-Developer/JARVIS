@@ -10,12 +10,23 @@ __pycache__/
 *.backup
 *.bak*
 
+# Local authenticator configuration and key material; keep out of version control
+/JARVIS_CLI_AUTHENTICATION/.config/
+
 # Keep Jarvis configuration files trackable
 !/.config/
 !/.config/jarvis/
 !/.config/jarvis/**
 /.config/jarvis/telegram.json
 /.config/jarvis/twilio.json
+
+# TLS certificates and private keys for the optional HTTPS sign-in listener
+# (normally under ~/.config/jarvis/tls); never commit key material
+/.config/jarvis/tls/
+/tls/
+/*.key
+/*.pem
+/*.crt
 
 # Generated audio
 /kokoro_test.wav

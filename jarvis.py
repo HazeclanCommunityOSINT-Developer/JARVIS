@@ -11,6 +11,7 @@ import base64
 import configparser
 import datetime
 import difflib
+import getpass
 import glob
 import json
 import os
@@ -28,19 +29,24 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import warnings
 
 import numpy as np
 import ollama
 from faster_whisper import WhisperModel
 import jarvis_dashboard as dashboard
-from jarvis_face import FaceRecognitionService
+from JARVIS_CLI_AUTHENTICATION.jarvis_auth import (
+    ACCOUNT_SECRET_NAME, AuthenticationManager,
+)
+from JARVIS_CLI_AUTHENTICATION.jarvis_face import FaceRecognitionService
 from jarvis_call_assistance import CallerAssistance
 from jarvis_debug_terminal import BrowserTerminal
 from jarvis_telegram import (
     TelegramBotDaemon, save_telegram_settings, telegram_settings,
 )
 from jarvis_twilio import TwilioBridge
-from jarvis_vault import ConversationVault
+from JARVIS_CLI_AUTHENTICATION.jarvis_keepass import KeePassXCSecretStore
+from jarvis_vault import ConversationVault, VaultUnlockError
 
 # ---------- CONFIG ----------
 # Effort modes (say "fast", "normal", or "deep" by itself). If a model won't fit in RAM,
@@ -48,6 +54,8 @@ from jarvis_vault import ConversationVault
 MODES = {"fast": "qwen3.5:4b", "normal": "qwen3.5:9b", "deep": "qwen3:14b"}
 MODE = "fast"
 LLM = MODES[MODE]
+DEFAULT_AUTH_KEEPASS_DATABASE = os.path.expanduser(
+    "~/JARVIS_ENCRYPTED_VAULT-RUNTIME-V1.2.1.kdbx")
 TWILIO_VOICE_MODEL = "qwen3:1.7b"
 MAX_AGENT_STEPS = 5
 MOTION_EVENTS = "/var/lib/motion/jarvis-events.jsonl"  # written by jarvis-motion-event.sh
@@ -436,9 +444,8 @@ elif _saved_settings != {}:
     dashboard.add_event("Storage error", "settings.json has an invalid structure; using built-in settings")
 
 
-print(f"Loading speech model ({WHISPER})...")
 STT_LOCK = threading.RLock()
-stt = WhisperModel(WHISPER, device="cpu", compute_type="int8")
+stt = None
 
 
 def runtime_settings():
@@ -566,12 +573,7 @@ def update_runtime_settings(values):
     return settings
 
 
-FACTS = load_json(MEMORY_FILE, [])
-if not isinstance(FACTS, list) or any(not isinstance(fact, str) for fact in FACTS):
-    print("[storage] memory.json must contain a JSON array of strings; starting with empty memory")
-    dashboard.add_event("Storage error", "memory.json has an invalid structure; using empty memory")
-    FACTS = []
-print(f"Loaded {len(FACTS)} remembered facts.")
+FACTS = []
 
 
 def remember(fact):
@@ -644,7 +646,7 @@ def sh(*cmd):
 # the exact command and waits for you to type y. The block list is a best-effort
 # backstop, NOT the security boundary: your confirmation is.
 SAFE_CMDS = {"ls", "pwd", "df", "free", "uptime", "whoami", "date", "uname",
-             "lsblk", "ps", "head", "tail", "wc", "cat", "du", "nproc", "hostname"}
+             "lsblk", "wc", "du", "nproc", "hostname"}
 NEVER = re.compile(
     r"\bsudo\b|\bpkexec\b|\bmkfs|\bdd\s|:\(\)\s*\{|>\s*/dev/(sd|nvme)"
     r"|rm\s+(?:-\S+\s+)*(/|~|\$HOME)/?\*?(\s|$)|\b(shutdown|reboot|poweroff)\b",
@@ -1208,9 +1210,11 @@ FOLLOW_UP_READY = False
 SPEAK_LOCK = threading.RLock()
 PRESENCE_QUEUE = queue.Queue(maxsize=20)
 FACE_SERVICE = None
-VOICE_VAULT = ConversationVault()
+JARVIS_VAULT = ConversationVault()
+JARVIS_AUTH_STORE = JARVIS_VAULT
 DEBUG_TERMINAL = BrowserTerminal()
 atexit.register(DEBUG_TERMINAL.close_active)
+atexit.register(JARVIS_VAULT.lock)
 
 
 class ShutdownRequested(Exception):
@@ -1399,7 +1403,7 @@ def _transcribe_audio(audio):
 
 def _archive_transcription(speaker, source, text, pcm16=None, sample_rate=SAMPLE_RATE):
     try:
-        record = VOICE_VAULT.record(speaker, source, text, pcm16, sample_rate)
+        record = JARVIS_VAULT.record(speaker, source, text, pcm16, sample_rate)
     except Exception as exc:
         dashboard.add_transcription(speaker, source, text, has_audio=False)
         message = f"Could not archive {source} transcription: {type(exc).__name__}: {exc}"
@@ -1893,6 +1897,7 @@ TELEGRAM_HISTORY_LOCK = threading.Lock()
 TWILIO_HISTORIES = {}
 TWILIO_HISTORY_LOCK = threading.Lock()
 TWILIO_BRIDGE = None
+JARVIS_AUTH = None
 TELEGRAM_BOT = None
 
 
@@ -2185,10 +2190,10 @@ def startup_message():
     return f"It's {current_time}. {current_weather} Online."
 
 
-def get_debug_snapshot():
+def get_debug_snapshot(include_private=True):
     current = dashboard.snapshot()
     checks = [
-        {"name": "JARVIS", "detail": f"{current.get('status', 'unknown')} · {current.get('activity', '')}"},
+        {"name": "JARVIS", "detail": current.get("status", "unknown")},
         {"name": "Model", "detail": current.get("model", "not configured")},
         {"name": "Telegram", "detail": current.get("telegram", "not configured")},
         {"name": "Twilio", "detail": "configured" if current.get("twilio", {}).get("enabled") else "disabled"},
@@ -2212,9 +2217,16 @@ def get_debug_snapshot():
         checks.append({"name": "JARVIS peak memory", "detail": f"{memory_mb:.0f} MB"})
     except (OSError, ValueError) as exc:
         checks.append({"name": "JARVIS peak memory", "detail": f"Unavailable: {type(exc).__name__}"})
+    health = {
+        "collected_at": datetime.datetime.now().astimezone().strftime("%H:%M:%S"),
+        "checks": checks,
+    }
+    if not include_private:
+        return health
+    checks[0]["detail"] += f" · {current.get('activity', '')}"
     try:
-        vault = VOICE_VAULT.stats()
-        transcripts = VOICE_VAULT.recent(50)
+        vault = JARVIS_VAULT.stats()
+        transcripts = JARVIS_VAULT.recent(50)
     except (OSError, RuntimeError, ValueError) as exc:
         vault = {"wav_count": 0, "size_bytes": 0, "directory_mode": "unavailable"}
         transcripts = []
@@ -2232,8 +2244,7 @@ def get_debug_snapshot():
                for word in ("error", "failed", "exception"))
     ][-10:]
     return {
-        "collected_at": datetime.datetime.now().astimezone().strftime("%H:%M:%S"),
-        "checks": checks,
+        **health,
         "vault": vault,
         "transcriptions": transcripts,
         "recent_errors": errors,
@@ -2269,8 +2280,26 @@ def debug_terminal_request(action, payload):
 
 def main():
     global CURRENT_USER_PROFILE, FACE_SERVICE, FOLLOW_UP_READY, TWILIO_BRIDGE
+    global JARVIS_AUTH, JARVIS_AUTH_STORE
     global AUDIO_LIBRARY, DOWNLOADS_DIR, VLC_PLAYER, TELEGRAM_BOT
+    global FACTS, stt
     FOLLOW_UP_READY = False
+    try:
+        unlock_vault_at_startup()
+    except (OSError, RuntimeError, ValueError, EOFError) as exc:
+        print(f"[startup] Startup stopped: {exc}")
+        return
+    except KeyboardInterrupt:
+        print("[vault] Startup cancelled.")
+        return
+    print(f"Loading speech model ({WHISPER})...")
+    stt = WhisperModel(WHISPER, device="cpu", compute_type="int8")
+    FACTS = load_json(MEMORY_FILE, [])
+    if not isinstance(FACTS, list) or any(not isinstance(fact, str) for fact in FACTS):
+        print("[storage] memory.json must contain a JSON array of strings; starting with empty memory")
+        dashboard.add_event("Storage error", "memory.json has an invalid structure; using empty memory")
+        FACTS = []
+    print(f"Loaded {len(FACTS)} remembered facts.")
     DOWNLOADS_DIR = resolve_downloads_directory()
     VLC_PLAYER = shutil.which("vlc") or shutil.which("cvlc")
     AUDIO_LIBRARY = index_downloaded_audio(DOWNLOADS_DIR)
@@ -2291,6 +2320,13 @@ def main():
         TWILIO_BRIDGE = None
         print(f"[twilio] {exc}")
         dashboard.add_event("Twilio error", str(exc))
+    JARVIS_AUTH = AuthenticationManager(JARVIS_AUTH_STORE, TWILIO_BRIDGE)
+    dashboard.configure_authentication(JARVIS_AUTH)
+    if JARVIS_AUTH.bootstrap_token:
+        print("[auth] Temporary dashboard setup token (enter in the local dashboard):")
+        print(JARVIS_AUTH.bootstrap_token)
+    if JARVIS_AUTH.startup_uid:
+        print(f"[auth] Dashboard sign-in UID (enter it first on the sign-in page): {JARVIS_AUTH.startup_uid}")
     dashboard.configure_controls(update_runtime_settings, face_service, TWILIO_BRIDGE)
     dashboard.configure_debug_controls(get_debug_snapshot, debug_terminal_request)
     dashboard.set_state(
@@ -2457,6 +2493,7 @@ def main():
     except RuntimeError as exc:
         print(f"[shutdown] Could not stop the isolated terminal: {exc}")
     MOTION_STOP.set()
+    dashboard.stop_dashboard()
     if telegram_bot:
         telegram_bot.stop()
     if TWILIO_BRIDGE:
@@ -2473,6 +2510,54 @@ def main():
     signal.signal(signal.SIGINT, previous_sigint_handler)
     signal.signal(signal.SIGTERM, previous_sigterm_handler)
     dashboard.set_state(status="stopped", activity="JARVIS stopped")
+
+
+def unlock_vault_at_startup():
+    """Initialize or unlock encrypted vault data before starting any services."""
+    global JARVIS_AUTH_STORE
+    if not sys.stdin.isatty():
+        raise RuntimeError("Unlock the encrypted vault from an interactive terminal.")
+
+    def secure_prompt(label):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                return getpass.getpass(label)
+        except getpass.GetPassWarning as exc:
+            raise RuntimeError(
+                "Secure hidden passphrase input is unavailable in this terminal.") from exc
+
+    if JARVIS_VAULT.is_initialized():
+        while True:
+            try:
+                JARVIS_VAULT.unlock(secure_prompt("JARVIS archive passphrase (Ctrl+C to quit): "))
+                break
+            except VaultUnlockError as exc:
+                print(f"[vault] {exc} Use the passphrase chosen at first JARVIS startup.")
+        print("[vault] Encrypted archive unlocked.")
+    else:
+        print("[vault] First startup: choose a passphrase of at least 12 characters.")
+        passphrase = secure_prompt("Create vault passphrase: ")
+        confirmation = secure_prompt("Confirm vault passphrase: ")
+        if passphrase != confirmation:
+            raise RuntimeError("The passphrases did not match; no vault key was created.")
+        JARVIS_VAULT.initialize(passphrase)
+        passphrase = None
+        confirmation = None
+        print("[vault] Encrypted archive initialized.")
+
+    database_path = os.environ.get(
+        "JARVIS_AUTH_KEEPASSXC_DATABASE", DEFAULT_AUTH_KEEPASS_DATABASE).strip()
+    if not database_path:
+        raise RuntimeError(
+            "Set JARVIS_AUTH_KEEPASSXC_DATABASE to the KeePassXC KDBX path.")
+    collection_label = os.environ.get("JARVIS_AUTH_KEEPASSXC_COLLECTION")
+    auth_store = KeePassXCSecretStore.open_at_startup(database_path, collection_label)
+    migrated = auth_store.migrate_secret_from(JARVIS_VAULT, ACCOUNT_SECRET_NAME)
+    JARVIS_AUTH_STORE = auth_store
+    print("[auth] KeePassXC Secret Service is active for dashboard auth records.")
+    if migrated:
+        print("[auth] Existing dashboard auth record migrated and verified.")
 
 
 if __name__ == "__main__":

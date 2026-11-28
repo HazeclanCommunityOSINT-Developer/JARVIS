@@ -1,29 +1,49 @@
-"""Local read-only web dashboard for JARVIS runtime state."""
+"""JARVIS dashboard and its opt-in HTTPS tunnel and native HTTPS entry points."""
 from datetime import datetime
 import ast
+import base64
+import hashlib
+import hmac
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import ipaddress
+import io
 import json
 import os
 import re
+import secrets
 import shutil
+import socketserver
+import ssl
 import subprocess
 import threading
 import time
 import webbrowser
+from http.cookies import CookieError, SimpleCookie
+
+from JARVIS_CLI_AUTHENTICATION.jarvis_auth import AuthenticationError
+import jarvis_ingress
+import jarvis_tls
 
 
 HOST = "localhost"
 PORT = 8766
 URL = f"http://{HOST}:{PORT}/"
+MAX_DASHBOARD_CONNECTIONS = 16
+MAX_JSON_BODY_BYTES = 8192
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 10
+TLS_CLOSE_TIMEOUT_SECONDS = 1
 _lock = threading.Lock()
-_server = None
+_servers = []
+_server_lock = threading.Lock()
+_cookie_key = secrets.token_bytes(32)
+_camera_slots = threading.BoundedSemaphore(3)
 _settings_handler = None
 _face_service = None
 _twilio_service = None
 _telegram_settings_handler = None
 _debug_snapshot_handler = None
 _debug_terminal_handler = None
+_auth_manager = None
 _transcriptions = []
 _connection_alert_lock = threading.Lock()
 _last_connection_alert = None
@@ -31,6 +51,28 @@ _CONNECTION_ALERT_COOLDOWN = 600
 _performance_lock = threading.Lock()
 _previous_cpu_times = None
 MAX_TERMINAL_TEXT_CHARS = 500_000
+
+
+def _validated_content_length(headers, maximum):
+    """Reject ambiguous or unsupported request-body framing."""
+    if headers.get_all("Transfer-Encoding", []):
+        return None
+    values = headers.get_all("Content-Length", [])
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,5}", values[0]):
+        return None
+    length = int(values[0])
+    return length if 1 <= length <= maximum else None
+
+
+def _json_object_no_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON fields are not accepted.")
+        result[key] = value
+    return result
+
+
 _state = {
     "status": "starting",
     "activity": "Starting JARVIS",
@@ -310,9 +352,9 @@ _PAGE = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' http://localhost:8081">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'nonce-__CSP_NONCE__'; script-src 'nonce-__CSP_NONCE__'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>JARVIS Dashboard</title>
-  <style>
+  <style nonce="__CSP_NONCE__">
     :root { color-scheme:dark; --bg:#0b1018; --sidebar:#0c141f; --panel:#121b28; --line:#243247; --ink:#e8f0fa; --muted:#8da2bb; --cyan:#64d5e7; --gold:#f2c879; }
     * { box-sizing:border-box }
     body { margin:0; min-height:100vh; background:radial-gradient(ellipse at top,#17273b,var(--bg) 58%); color:var(--ink); font:15px/1.5 system-ui,sans-serif }
@@ -340,7 +382,7 @@ _PAGE = """<!doctype html>
     .badge { border:1px solid #2c5260; border-radius:999px; padding:6px 12px; color:var(--cyan); background:#0e1824; text-transform:uppercase; font-size:11px; letter-spacing:.1em }
     .theme-toggle { border:1px solid #3c627d; border-radius:999px; padding:6px 11px; color:var(--ink); background:#132536; cursor:pointer; font:inherit; font-size:11px; letter-spacing:.04em; transition:background .2s,border-color .2s,box-shadow .2s }
     .theme-toggle:hover { background:#1b3b55; border-color:#64d5e7; box-shadow:0 0 14px #64d5e733 }
-    .page[hidden] { display:none }
+    [hidden] { display:none!important }
     .page { animation:page-in .18s ease-out }
     @keyframes page-in { from { opacity:.55; transform:translateY(3px) } to { opacity:1; transform:translateY(0) } }
     .page-intro { margin:-7px 0 16px; color:var(--muted); font-size:13px }
@@ -385,6 +427,8 @@ _PAGE = """<!doctype html>
     }
     .card,.panel { background:linear-gradient(145deg,#162333,var(--panel)); border:1px solid var(--line); border-radius:15px; box-shadow:0 12px 30px #0003 }
     .panel { padding:20px; min-height:0 }
+    .spaced-panel { margin-top:14px }
+    .security-qr { width:min(220px,100%); background:white; padding:8px; border-radius:8px }
     .overview-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px }
     .overview-head h2 { margin:0 }
     .tool-count { color:var(--muted); font-size:12px }
@@ -1060,7 +1104,7 @@ _PAGE = """<!doctype html>
     }
   </style>
 </head>
-<body>
+<body data-site="__SITE__">
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand"><div class="brand-mark" aria-hidden="true">J</div><div><div class="brand-name">JARVIS</div><div class="brand-caption">Local assistant</div></div></div>
@@ -1069,13 +1113,14 @@ _PAGE = """<!doctype html>
         <a class="nav-link" href="#vision" data-page="vision"><span class="nav-icon" aria-hidden="true">02</span><span>Vision</span></a>
         <a class="nav-link" href="#systems" data-page="systems"><span class="nav-icon" aria-hidden="true">03</span><span>Systems</span></a>
         <a class="nav-link" href="#debug" data-page="debug"><span class="nav-icon" aria-hidden="true">04</span><span>Debug</span></a>
+        <a class="nav-link" href="#account" data-page="account"><span class="nav-icon" aria-hidden="true">05</span><span>Account security</span></a>
       </nav>
       <div class="sidebar-foot"><span class="local-dot" aria-hidden="true"></span><span>Running on this computer</span></div>
     </aside>
     <main class="content" id="main-content">
       <header class="topbar">
         <div><div class="eyebrow">JARVIS control center</div><h1 id="page-title">Overview</h1><p id="page-subtitle" class="subtitle">Live runtime status and available capabilities.</p></div>
-        <div class="runtime"><span class="runtime-label">Runtime status</span><div id="status" class="badge">Starting</div><button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false">Aero · Off</button></div>
+        <div class="runtime"><span class="runtime-label">Runtime status</span><div id="status" class="badge">Starting</div><button class="control-button" id="logout-button" type="button">Sign out</button><button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false">Aero · Off</button></div>
       </header>
 
       <section class="page" id="page-command" data-title="Command" data-subtitle="JARVIS status, conversation, and runtime activity.">
@@ -1127,8 +1172,8 @@ _PAGE = """<!doctype html>
       <section class="page-section" id="page-camera">
         <article class="panel">
           <h2>Motion camera</h2>
-          <div class="stream-frame"><img src="http://localhost:8081/0/stream" alt="Live motion camera stream" onerror="document.getElementById('stream-status').textContent='Stream unavailable at localhost:8081/0/stream'"></div>
-          <div id="stream-status" class="stream-note">Live stream: localhost:8081/0/stream</div>
+          <div class="stream-frame"><img id="motion-stream" alt="Live motion camera stream"></div>
+          <div id="stream-status" class="stream-note"></div>
         </article>
       </section>
 
@@ -1186,19 +1231,19 @@ _PAGE = """<!doctype html>
             <div class="control-row"><button class="control-button" type="submit">Save settings</button><span id="settings-message" class="control-message"></span></div>
           </form>
         </article>
-        <article class="panel" style="margin-top:14px">
+        <article class="panel spaced-panel">
           <h2>Telegram bot</h2>
-          <details><summary>Token storage and access details</summary><p>The bot token is stored in ~/.config/jarvis/telegram.json with owner-only permissions. Leave the token blank to keep the saved token. An empty allowed-user list permits any private Telegram user; add numeric user IDs to restrict access.</p></details>
+          <details><summary>Token storage and access details</summary><p>The bot token is stored in ~/.config/jarvis/telegram.json with owner-only permissions. Leave the token blank to keep the saved token. At least one allowed numeric Telegram user ID is required to enable the bot; messages from every other user are ignored.</p></details>
           <form id="telegram-form">
             <div class="settings-grid">
               <label class="setting">Bot token<input name="bot_token" type="password" autocomplete="new-password" placeholder="Enter Telegram bot token"></label>
-              <label class="setting">Allowed Telegram user IDs · one per line<textarea name="allowed_user_ids" rows="3" placeholder="123456789"></textarea></label>
+              <label class="setting">Allowed Telegram user IDs · one per line, required to enable<textarea name="allowed_user_ids" rows="3" placeholder="123456789"></textarea></label>
               <label class="setting check"><input name="enabled" type="checkbox"> Enable Telegram bot</label>
             </div>
             <div class="control-row"><button class="control-button" type="submit">Save Telegram settings</button><span id="telegram-message" class="control-message"></span></div>
           </form>
         </article>
-        <article class="panel" style="margin-top:14px">
+        <article class="panel spaced-panel">
           <h2>Twilio SMS and VoIP voice</h2>
           <details><summary>Connection and call-routing details</summary><p>Credentials stay in ~/.config/jarvis/twilio.json. The listener speaks HTTP; use a TLS-terminating HTTPS proxy/tunnel. Keep Loopback for a proxy on this computer; select All interfaces when another device/router forwards HTTP to this computer.</p><p>Secretary mode routes calls from any non-blocked number to JARVIS; SMS stays allowlist-only, and the blocklist takes precedence. Google Maps location links are saved only from the configured, allowlisted owner number.</p></details>
           <form id="twilio-form">
@@ -1260,8 +1305,8 @@ _PAGE = """<!doctype html>
           </div>
         </article>
         <article class="panel debug-vault-panel">
-          <div class="overview-head"><h2>Private voice vault</h2><span id="vault-status" class="tool-count">Loading…</span></div>
-          <p class="stream-note">Audio and transcript files remain on this computer under owner-only permissions; audio files are never served by the dashboard.</p>
+          <div class="overview-head"><h2>Private data vault</h2><span id="vault-status" class="tool-count">Loading…</span></div>
+          <p class="stream-note">Vault data stays on this computer. Audio is encrypted and never served by the dashboard; transcript previews are available after startup unlock.</p>
           <div id="debug-transcriptions" class="debug-list"><div class="empty">Loading transcripts…</div></div>
         </article>
         <article class="panel debug-errors-panel">
@@ -1269,19 +1314,104 @@ _PAGE = """<!doctype html>
           <div id="debug-errors" class="debug-list"><div class="empty">No errors recorded.</div></div>
         </article>
       </section>
-      <footer>Served locally at localhost:8766 · refreshes automatically</footer>
+
+      <section class="page" id="page-account" data-title="Account security" data-subtitle="Dashboard sign-in factors and recovery information.">
+        <article class="panel">
+          <div class="overview-head"><h2>Dashboard account</h2><button class="control-button" id="account-refresh" type="button">Refresh status</button></div>
+          <div class="face-summary">
+            <div class="face-value"><div class="label">Username</div><div id="account-username" class="value">Loading…</div></div>
+            <div class="face-value"><div class="label">Sign-in UID</div><div id="account-uid" class="value">Loading…</div></div>
+            <div class="face-value"><div class="label">Voice number</div><div id="account-phone" class="value">Loading…</div></div>
+            <div class="face-value"><div class="label">Recovery codes</div><div id="account-recovery-count" class="value">Loading…</div></div>
+          </div>
+          <p class="stream-note">Every new dashboard login requires your UID, your password, a TOTP code from a compatible authenticator app, and a voice code sent to the verified account phone shown above. Account factors are stored in the configured encrypted auth store. Save recovery codes offline; each code can be used once in place of a TOTP code, and voice verification is still required.</p>
+          <p class="stream-note">Voice codes use Twilio Programmable Voice and are spoken only after a keypad press. To change the phone, first add the new number to Twilio's allowed list and remove it from the blocklist. Phone-network verification can still be intercepted or redirected.</p>
+          <div id="account-message" class="control-message" role="status"></div>
+        </article>
+        <article class="panel spaced-panel">
+          <h2>Change a security factor</h2>
+          <form id="security-stepup-form">
+            <label class="setting">What do you want to change?
+              <select name="change_type" required>
+                <option value="password">Password</option>
+                <option value="authenticator">Authenticator</option>
+                <option value="phone">Verified phone number</option>
+              </select>
+            </label>
+            <label class="setting">Current password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+            <label class="setting">Current authenticator code or one unused recovery code<input name="factor_code" autocomplete="one-time-code" required maxlength="128"></label>
+            <div class="control-row"><button class="control-button" type="submit">Verify current factors</button><span id="security-message" class="control-message" role="status"></span></div>
+          </form>
+          <form id="security-current-voice-form" hidden>
+            <p>Enter the voice code sent to <span id="security-current-phone"></span>.</p>
+            <label class="setting">Voice code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+            <div class="control-row"><button class="control-button" type="submit">Verify current phone</button></div>
+          </form>
+          <form id="security-password-form" hidden>
+            <label class="setting">New password · at least 12 characters<input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+            <label class="setting">Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+            <div class="control-row"><button class="control-button" type="submit">Change password</button></div>
+          </form>
+          <section id="security-authenticator-stage" hidden>
+            <p>Scan this QR code in Proton Authenticator or another app that supports standard TOTP. The new authenticator replaces the current one after its code is verified.</p>
+            <img id="security-qr" class="security-qr" alt="New authenticator setup QR code" hidden>
+            <div id="security-totp-secret" class="tool"></div>
+            <p>Provisioning URI: <code id="security-totp-uri"></code></p>
+            <form id="security-authenticator-form">
+              <label class="setting">Code from the new authenticator<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+              <div class="control-row"><button class="control-button" type="submit">Verify and replace authenticator</button></div>
+            </form>
+          </section>
+          <form id="security-phone-form" hidden>
+            <label class="setting">New verified phone number (E.164)<input name="new_phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+15551234567" pattern="[+][1-9][0-9]{7,14}" required maxlength="16"></label>
+            <div class="control-row"><button class="control-button" type="submit">Call new phone</button></div>
+          </form>
+          <form id="security-new-phone-voice-form" hidden>
+            <p>Enter the voice code sent to <span id="security-new-phone"></span>.</p>
+            <label class="setting">Voice code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+            <div class="control-row"><button class="control-button" type="submit">Verify and rebind phone</button></div>
+          </form>
+          <section id="security-recovery-codes" hidden>
+            <h2>Save the replacement recovery codes</h2>
+            <p class="stream-note">These are shown once. Store them offline; they replace all previous recovery codes.</p>
+            <pre id="security-recovery-code-list"></pre>
+            <div class="control-row"><button class="control-button" id="security-codes-saved" type="button">I saved the codes</button></div>
+          </section>
+        </article>
+      </section>
+      <footer>JARVIS dashboard</footer>
     </main>
   </div>
-  <script>
+  <script nonce="__CSP_NONCE__">
     let terminalRefreshPending=false;
     let debugTerminalToken="";
     let debugTerminalCursor=0;
     let debugTerminalPolling=false;
     let debugTerminalFinished=false;
+    const site=document.body.dataset.site;
+    const publicOrigins={dashboard:"__DASHBOARD_ORIGIN__",account:"__ACCOUNT_ORIGIN__",debug:"__DEBUG_ORIGIN__"};
+    const stream=document.getElementById("motion-stream");
+    stream.addEventListener("error",()=>{
+      if(stream.hasAttribute("src"))document.getElementById("stream-status").textContent="Motion stream unavailable.";
+    });
+    if(site!=="local"){
+      for(const link of document.querySelectorAll(".nav-link")){
+        const page=link.dataset.page;
+        const target=["command","vision"].includes(page)?"dashboard":page;
+        if(target===site)continue;
+        if(publicOrigins[target])link.href=publicOrigins[target]+"/#"+page;
+        else link.remove();
+      }
+      document.getElementById("page-recognition").hidden=true;
+      for(const panel of document.querySelectorAll(".debug-konsole-panel,.debug-terminal-panel,.debug-vault-panel,.debug-errors-panel"))panel.hidden=true;
+      if(site==="debug")document.getElementById("page-debug").dataset.subtitle="System health and runtime checks.";
+    }
     function selectPage(id){
       const groups={overview:"command",conversation:"command",activity:"command",
         camera:"vision",recognition:"vision",terminals:"debug",settings:"systems"};
-      const pageId=groups[id]||id;
+      let pageId=groups[id]||id;
+      if(site==="debug"||site==="account")pageId=site;
+      if(site==="dashboard"&&!["command","vision"].includes(pageId))pageId="command";
       const page=document.getElementById(`page-${pageId}`)||document.getElementById("page-command");
       for(const item of document.querySelectorAll(".page"))item.hidden=item!==page;
       for(const link of document.querySelectorAll(".nav-link")){
@@ -1291,11 +1421,14 @@ _PAGE = """<!doctype html>
       document.getElementById("page-title").textContent=page.dataset.title;
       document.getElementById("page-subtitle").textContent=page.dataset.subtitle;
       document.title=`${page.dataset.title} · JARVIS`;
-      if(pageId==="debug"){refreshTerminals();refreshDebug();}
+      if(pageId==="vision"){
+        if(!stream.hasAttribute("src")){document.getElementById("stream-status").textContent="";stream.src="/motion/";}
+      }else stream.removeAttribute("src");
+      if(pageId==="debug"){if(site==="local")refreshTerminals();refreshDebug();}
+      if(pageId==="account"){refreshAccountStatus();}
     }
     function syncPageFromHash(){selectPage(window.location.hash.slice(1)||"overview");}
     window.addEventListener("hashchange",syncPageFromHash);
-    syncPageFromHash();
     const put=(id,value)=>document.getElementById(id).textContent=value||"—";
     const themeToggle=document.getElementById("theme-toggle");
     function setAeroTheme(enabled,persist=false){
@@ -1594,7 +1727,7 @@ _PAGE = """<!doctype html>
       form.elements.location_owner_number.value=t.location_owner_number||"";
       form.elements.connection_alert_number.value=t.connection_alert_number||"";
       for(const key of ["enabled","inbound_sms","inbound_voice","secretary_mode","outbound_sms","outbound_voice"]){form.elements[key].checked=!!t[key];}
-      put("twilio-webhook-paths",`Webhook endpoints: ${t.webhook_url||"set a public HTTPS origin"}/twilio/sms · /twilio/voice · /twilio/voice/response (local listener port ${t.webhook_port||8767}). To detect inbound call endings, set your Twilio phone number's Status Callback URL to ${t.voice_status_callback_url||"your public HTTPS origin/twilio/voice/status"} and method to POST.`);
+      put("twilio-webhook-paths",`Webhook endpoints: ${t.webhook_url||"set a public HTTPS origin"}/twilio/sms · /twilio/voice · /twilio/voice/response · /twilio/authentication/* (local listener port ${t.webhook_port||8767}). Authentication callbacks require Twilio signature validation. To detect inbound call endings, set your Twilio phone number's Status Callback URL to ${t.voice_status_callback_url||"your public HTTPS origin/twilio/voice/status"} and method to POST.`);
     }
     document.getElementById("twilio-form").addEventListener("input",()=>twilioDirty=true);
     document.getElementById("twilio-form").addEventListener("change",()=>twilioDirty=true);
@@ -1630,7 +1763,7 @@ _PAGE = """<!doctype html>
     }
     async function postControl(path,data,messageId){
       const target=document.getElementById(messageId);target.textContent="Saving…";
-      try{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const body=await r.json();if(!r.ok)throw new Error(body.error||"Request failed");target.textContent=body.message||"Done.";}
+      try{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const body=await r.json();if(r.status===401){location.assign("/login");return false;}if(!r.ok)throw new Error(body.error||"Request failed");target.textContent=body.message||"Done.";}
       catch(e){target.textContent=e.message;return false;}
       return true;
     }
@@ -1681,34 +1814,410 @@ _PAGE = """<!doctype html>
     document.getElementById("face-start").onclick=()=>postControl("/api/faces/start",{},"enroll-message");
     document.getElementById("face-stop").onclick=()=>postControl("/api/faces/stop",{},"enroll-message");
     async function refresh(){
-      try{const response=await fetch("/api/state",{cache:"no-store"});if(!response.ok)throw new Error("offline");const s=await response.json();
+      try{const response=await fetch("/api/state",{cache:"no-store"});if(response.status===401){location.assign("/login");return;}if(!response.ok)throw new Error("offline");const s=await response.json();
         put("status",s.status);put("model",s.model);put("mode",s.mode);put("activity",s.activity);
         renderVoiceState(s.status,s.activity,s.voice_call);
         put("telegram-status",` · Telegram: ${s.telegram||"not-configured"}`);
         renderPerformance(s.performance);
         renderTools(s.tools);
-        renderSettings(s.settings);renderFace(s.facial);
-        renderTelegram(s.telegram_settings);
-        renderTwilio(s.twilio);
+        if(site==="local"){
+          renderSettings(s.settings);renderFace(s.facial);
+          renderTelegram(s.telegram_settings);renderTwilio(s.twilio);
+        }
         renderList("messages",s.messages,"message");renderList("events",s.events,"event");
       }catch(_){put("status","Disconnected");}
     }
-    refresh();setInterval(refresh,1200);
-    setInterval(()=>{if(!document.getElementById("page-debug").hidden)refreshTerminals();},5000);
+    async function refreshAccountStatus(){
+      const message=document.getElementById("account-message");message.textContent="Loading account status…";
+      try{const response=await fetch("/api/auth/account",{cache:"no-store"});const data=await response.json();
+        if(!response.ok){if(response.status===401)location.assign("/login");throw new Error(data.error||"Could not read account status.");}
+        put("account-username",data.username);put("account-uid",data.uid);put("account-phone",data.voice_phone);
+        put("account-recovery-count",String(data.recovery_codes_remaining));
+        message.textContent=`${data.authenticator} · ${data.voice_factor}`;
+      }catch(error){message.textContent=error.message||"Account status unavailable.";}
+    }
+    document.getElementById("account-refresh").addEventListener("click",refreshAccountStatus);
+    let accountSecurityChallenge="";
+    const securityStageIds=["security-current-voice-form","security-password-form",
+      "security-authenticator-stage","security-phone-form","security-new-phone-voice-form",
+      "security-recovery-codes"];
+    function resetSecurityStages(){
+      for(const id of securityStageIds)document.getElementById(id).hidden=true;
+      document.getElementById("security-stepup-form").hidden=false;
+      accountSecurityChallenge="";
+    }
+    async function postAccountSecurity(path,data){
+      const message=document.getElementById("security-message");message.textContent="Verifying…";
+      const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),cache:"no-store"});
+      const body=await response.json();
+      if(response.status===401){location.assign("/login");throw new Error(body.error||"Sign in again.");}
+      if(!response.ok)throw new Error(body.error||"Security change failed.");
+      message.textContent=body.message||"Verified.";return body;
+    }
+    document.getElementById("security-stepup-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      try{const result=await postAccountSecurity("/api/auth/security/start",{
+        change_type:form.elements.change_type.value,password:form.elements.password.value,
+        factor_code:form.elements.factor_code.value});
+        accountSecurityChallenge=result.challenge_id;
+        put("security-current-phone",result.phone);
+        form.hidden=true;document.getElementById("security-current-voice-form").hidden=false;
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+      finally{form.elements.password.value="";form.elements.factor_code.value="";}
+    });
+    document.getElementById("security-current-voice-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      try{const result=await postAccountSecurity("/api/auth/security/current-voice",{
+        challenge_id:accountSecurityChallenge,code:form.elements.code.value});
+        form.hidden=true;
+        if(result.next==="password")document.getElementById("security-password-form").hidden=false;
+        else if(result.next==="authenticator"){
+          put("security-totp-secret",result.secret);put("security-totp-uri",result.otpauth_uri);
+          const qr=document.getElementById("security-qr");
+          if(result.qr_svg){qr.src=result.qr_svg;qr.hidden=false;}else{qr.removeAttribute("src");qr.hidden=true;}
+          document.getElementById("security-authenticator-stage").hidden=false;
+        }else if(result.next==="phone")document.getElementById("security-phone-form").hidden=false;
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+      finally{form.elements.code.value="";}
+    });
+    document.getElementById("security-password-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      if(form.elements.new_password.value!==form.elements.confirm_password.value){
+        document.getElementById("security-message").textContent="The new passwords do not match.";return;
+      }
+      try{const result=await postAccountSecurity("/api/auth/security/password/complete",{
+        challenge_id:accountSecurityChallenge,new_password:form.elements.new_password.value});
+        resetSecurityStages();document.getElementById("security-message").textContent=result.message;
+        await refreshAccountStatus();
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+      finally{form.elements.new_password.value="";form.elements.confirm_password.value="";}
+    });
+    document.getElementById("security-authenticator-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      try{const result=await postAccountSecurity("/api/auth/security/authenticator/complete",{
+        challenge_id:accountSecurityChallenge,code:form.elements.code.value});
+        document.getElementById("security-authenticator-stage").hidden=true;
+        document.getElementById("security-recovery-code-list").textContent=result.recovery_codes.join("\\n");
+        document.getElementById("security-recovery-codes").hidden=false;
+        document.getElementById("security-message").textContent=result.message;
+        accountSecurityChallenge="";await refreshAccountStatus();
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+      finally{form.elements.code.value="";}
+    });
+    document.getElementById("security-phone-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      try{const result=await postAccountSecurity("/api/auth/security/phone/start",{
+        challenge_id:accountSecurityChallenge,new_phone:form.elements.new_phone.value});
+        put("security-new-phone",result.phone);form.hidden=true;
+        document.getElementById("security-new-phone-voice-form").hidden=false;
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+    });
+    document.getElementById("security-new-phone-voice-form").addEventListener("submit",async event=>{
+      event.preventDefault();const form=event.currentTarget;
+      try{const result=await postAccountSecurity("/api/auth/security/phone/complete",{
+        challenge_id:accountSecurityChallenge,code:form.elements.code.value});
+        resetSecurityStages();document.getElementById("security-message").textContent=result.message;
+        await refreshAccountStatus();
+      }catch(error){document.getElementById("security-message").textContent=error.message;}
+      finally{form.elements.code.value="";}
+    });
+    document.getElementById("security-codes-saved").addEventListener("click",()=>{
+      document.getElementById("security-recovery-code-list").textContent="";
+      resetSecurityStages();
+    });
+    document.getElementById("logout-button").addEventListener("click",async()=>{
+      try{await fetch("/api/auth/logout",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});}
+      finally{location.assign("/login");}
+    });
+    syncPageFromHash();
+    if(site==="local"||site==="dashboard"){refresh();setInterval(refresh,1200);}
+    else put("status","Signed in");
+    if(site==="local")setInterval(()=>{if(!document.getElementById("page-debug").hidden)refreshTerminals();},5000);
     setInterval(()=>{if(!document.getElementById("page-debug").hidden)refreshDebug();},5000);
   </script>
 </body>
 </html>""".encode("utf-8")
 
 
+_AUTH_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'nonce-__CSP_NONCE__'; script-src 'nonce-__CSP_NONCE__'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <title>JARVIS · Sign in</title>
+  <style nonce="__CSP_NONCE__">
+    :root{color-scheme:dark;--bg:#0b1018;--panel:#121b28;--line:#243247;--ink:#e8f0fa;--muted:#8da2bb;--cyan:#64d5e7;--gold:#f2c879}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:22px;background:radial-gradient(ellipse at top,#17273b,var(--bg) 58%);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+    main{width:min(560px,100%);padding:clamp(20px,5vw,36px);border-radius:16px;background:linear-gradient(145deg,#162333,var(--panel));box-shadow:0 12px 36px #0006}
+    h1{margin:0;color:var(--cyan);font-size:23px;letter-spacing:.12em}h2{margin:22px 0 8px;color:var(--gold);font-size:13px;text-transform:uppercase;letter-spacing:.12em}
+    p,.note{color:var(--muted);font-size:13px}.setting{display:grid;gap:5px;margin:12px 0;color:var(--muted);font-size:12px}
+    input{width:100%;border:1px solid var(--line);border-radius:8px;padding:10px;background:#0b141f;color:var(--ink);font:inherit}
+    input:focus,button:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+    button{border:1px solid #3c627d;border-radius:8px;padding:10px 14px;color:var(--ink);background:#173048;cursor:pointer;font:inherit}
+    button:disabled{opacity:.55;cursor:wait}.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:14px}
+    .message{min-height:22px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}.secret{padding:12px;border-radius:8px;background:#0b141f;color:var(--cyan);font:13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;user-select:all}
+    #qr,#recovery-qr{display:block;width:min(250px,100%);height:auto;margin:14px auto;background:white;padding:10px;border-radius:8px}code{overflow-wrap:anywhere}
+    [hidden]{display:none!important}pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#0b141f;border-radius:8px}
+  </style>
+</head>
+<body data-site="__SITE__">
+<main>
+  <h1>JARVIS</h1><p>Local dashboard · sign-in required</p>
+  <div id="global-message" class="message" role="alert">Checking account status…</div>
+  <p id="account-link" hidden><a href="__ACCOUNT_ORIGIN__/">Open account setup or recovery</a></p>
+  <section id="setup-section" hidden>
+    <h2>First account setup</h2>
+    <p>Enter the temporary setup token printed in the JARVIS terminal. The verification call goes only to the configured, allowlisted location-owner number and requires a keypad press before JARVIS reads the code.</p>
+    <form id="setup-form">
+      <label class="setting">Setup token<input name="bootstrap_token" type="password" autocomplete="off" required maxlength="128"></label>
+      <label class="setting">Username<input name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]{3,32}"></label>
+      <label class="setting">Password · at least 12 characters<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="1024"></label>
+      <label class="setting">Confirm password<input name="confirm_password" type="password" autocomplete="new-password" required minlength="12" maxlength="1024"></label>
+      <div class="row"><button type="submit">Call to verify owner phone</button></div>
+    </form>
+    <form id="setup-voice-form" hidden>
+      <p>Enter the six-digit code from the voice call <span id="setup-phone"></span>.</p>
+      <label class="setting">Voice code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+      <div class="row"><button type="submit">Verify voice code</button></div>
+    </form>
+    <section id="totp-stage" hidden>
+      <h2>Connect your authenticator</h2><p>Scan this QR code in Proton Authenticator or another app that supports standard TOTP. If scanning is unavailable, enter the secret manually.</p>
+      <img id="qr" alt="Authenticator setup QR code" hidden><div id="totp-secret" class="secret"></div>
+      <p>Provisioning URI: <code id="totp-uri"></code></p>
+      <form id="setup-totp-form">
+        <label class="setting">Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+        <div class="row"><button type="submit">Verify authenticator and finish</button></div>
+      </form>
+    </section>
+    <section id="recovery-stage" hidden><h2>Save your UID and recovery codes</h2><p>Your UID is required at the start of every sign-in. It is also shown on the Account security page.</p><div id="setup-uid" class="secret"></div><p>The recovery codes are shown once. Store them somewhere secure and offline.</p><pre id="recovery-codes"></pre><div class="row"><button id="continue-button" type="button">Continue to dashboard</button></div></section>
+  </section>
+  <section id="login-section" hidden>
+    <h2>Sign in</h2>
+    <form id="login-uid-form">
+      <p>Enter the UID issued by the JARVIS authentication backend. It was shown when your account was created, appears on the Account security page and is printed in the JARVIS terminal at startup.</p>
+      <label class="setting">UID<input name="uid" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="JV-XXXX-XXXX-XXXX-XXXX" required maxlength="32"></label>
+      <div class="row"><button type="submit">Continue</button></div>
+    </form>
+    <form id="login-password-form" hidden>
+      <label class="setting">Username<input name="username" autocomplete="username" required maxlength="32"></label>
+      <label class="setting">Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+      <div class="row"><button type="submit">Continue</button></div>
+    </form>
+    <form id="login-totp-form" hidden>
+      <p>Enter a current authenticator code or one unused recovery code.</p>
+      <label class="setting">Authenticator or recovery code<input name="code" autocomplete="one-time-code" required maxlength="128"></label>
+      <div class="row"><button type="submit">Verify and call verified phone</button></div>
+    </form>
+    <form id="login-voice-form" hidden>
+      <p>Enter the six-digit voice code sent to your verified phone <span id="login-phone"></span>.</p>
+      <label class="setting">Voice code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+      <div class="row"><button type="submit">Finish sign-in</button><button id="login-call-again" type="button">Call again</button></div>
+    </form>
+    <div class="row"><button id="phone-recovery-toggle" type="button" hidden>Lost access to your current phone?</button></div>
+    <section id="phone-recovery-section" hidden>
+      <h2>Recover account and phone</h2>
+      <p>Use two different unused recovery codes, verify a new phone number, then enroll a replacement authenticator. This sets a new password and replaces the verified phone and authenticator. The new number must already be in Twilio's allowed list and must not be blocked. Recovery codes are consumed when the request is accepted, even if the call is not answered or setup is not completed.</p>
+      <form id="phone-recovery-form">
+        <label class="setting">Username<input name="username" autocomplete="username" required maxlength="32"></label>
+        <label class="setting">Unused recovery code 1<input name="recovery_code_one" autocomplete="off" autocapitalize="none" spellcheck="false" required maxlength="128"></label>
+        <label class="setting">Unused recovery code 2<input name="recovery_code_two" autocomplete="off" autocapitalize="none" spellcheck="false" required maxlength="128"></label>
+        <label class="setting">New phone number (E.164)<input name="new_phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+15551234567" pattern="[+][1-9][0-9]{7,14}" required maxlength="16"></label>
+        <label class="setting">New password · at least 12 characters<input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+        <label class="setting">Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+        <div class="row"><button type="submit">Call new phone to recover account</button></div>
+      </form>
+      <form id="phone-recovery-voice-form" hidden>
+        <p>Enter the voice code sent to <span id="recovery-phone"></span>.</p>
+        <label class="setting">Voice code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+        <div class="row"><button type="submit">Verify phone and enroll authenticator</button></div>
+      </form>
+      <section id="phone-recovery-totp-stage" hidden>
+        <h2>Connect your replacement authenticator</h2>
+        <p>Scan this QR code in Proton Authenticator or another app that supports standard TOTP. The previous authenticator will be replaced only after the new code is verified.</p>
+        <img id="recovery-qr" alt="Replacement authenticator QR code" hidden>
+        <div id="recovery-totp-secret" class="secret"></div>
+        <p>Provisioning URI: <code id="recovery-totp-uri"></code></p>
+        <form id="phone-recovery-totp-form">
+          <label class="setting">Code from the replacement authenticator<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+          <div class="row"><button type="submit">Verify authenticator and complete recovery</button></div>
+        </form>
+      </section>
+      <section id="phone-recovery-codes-stage" hidden>
+        <h2>Save your new recovery codes</h2>
+        <p>They replace all previous recovery codes and are shown once. Store them offline.</p>
+        <pre id="phone-recovery-codes"></pre>
+        <div class="row"><button id="phone-recovery-continue" type="button">Continue to dashboard</button></div>
+      </section>
+    </section>
+  </section>
+</main>
+<script nonce="__CSP_NONCE__">
+  let setupChallenge="",loginChallenge="",loginPhone="",phoneRecoveryChallenge="";
+  const byId=id=>document.getElementById(id);
+  function showError(error){byId("global-message").textContent=error.message||"Request failed.";}
+  async function request(path,data){
+    const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),cache:"no-store"});
+    const body=await response.json();if(!response.ok){const error=new Error(body.error||"Request failed.");error.status=response.status;error.code=body.code;throw error;}return body;
+  }
+  async function sendAuth(path,data){
+    byId("global-message").textContent="Working…";
+    try{return await request(path,data);}catch(error){showError(error);throw error;}
+  }
+  fetch("/api/auth/status",{cache:"no-store"}).then(async response=>{
+    const status=await response.json();if(!response.ok)throw new Error(status.error||"Authentication is unavailable.");
+    const managesAccount=["local","account"].includes(document.body.dataset.site);
+    byId("account-link").hidden=managesAccount||!"__ACCOUNT_ORIGIN__";
+    if(status.setup_required){byId("setup-section").hidden=!managesAccount;byId("global-message").textContent=!managesAccount?"Complete account setup in Account security or the local dashboard.":status.voice_ready?"Create the dashboard account.":"Configure Twilio outbound voice, the HTTPS webhook origin, and the allowlisted location-owner number before account setup.";}
+    else{byId("login-section").hidden=false;byId("phone-recovery-toggle").hidden=!managesAccount;
+      byId("global-message").textContent=status.voice_ready?"Enter your dashboard credentials.":"The current verified phone is unavailable. Restore it or use phone recovery with two unused recovery codes and a new allowlisted phone.";}
+  }).catch(showError);
+  byId("phone-recovery-toggle").addEventListener("click",()=>{
+    const section=byId("phone-recovery-section");section.hidden=!section.hidden;
+    byId("phone-recovery-toggle").textContent=section.hidden?"Lost access to your current phone?":"Hide phone recovery";
+  });
+  byId("setup-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    if(form.elements.password.value!==form.elements.confirm_password.value){showError(new Error("The passwords do not match."));return;}
+    try{const result=await sendAuth("/api/auth/setup/start",{bootstrap_token:form.elements.bootstrap_token.value,username:form.elements.username.value,password:form.elements.password.value});
+      setupChallenge=result.challenge_id;byId("setup-phone").textContent=result.phone;form.hidden=true;byId("setup-voice-form").hidden=false;byId("global-message").textContent="Voice code sent.";}
+    catch(_){ }
+    finally{form.elements.bootstrap_token.value="";form.elements.password.value="";form.elements.confirm_password.value="";}
+  });
+  byId("setup-voice-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/setup/verify-voice",{challenge_id:setupChallenge,code:form.elements.code.value});
+      byId("setup-voice-form").hidden=true;byId("totp-stage").hidden=false;byId("totp-secret").textContent=result.secret;byId("totp-uri").textContent=result.otpauth_uri;
+      if(result.qr_svg){byId("qr").src=result.qr_svg;byId("qr").hidden=false;}byId("global-message").textContent="Authenticator secret created. Add it before continuing.";}
+    catch(_){ }
+    finally{form.elements.code.value="";}
+  });
+  byId("setup-totp-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/setup/verify-totp",{challenge_id:setupChallenge,code:form.elements.code.value});
+      byId("totp-stage").hidden=true;byId("recovery-stage").hidden=false;byId("setup-uid").textContent=result.uid;byId("recovery-codes").textContent=result.recovery_codes.join("\\n");byId("global-message").textContent="Account created. Save the UID and recovery codes now.";}
+    catch(_){ }
+    finally{form.elements.code.value="";}
+  });
+  byId("continue-button").addEventListener("click",()=>location.assign("/"));
+  byId("login-uid-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/login/uid",{uid:form.elements.uid.value});
+      loginChallenge=result.challenge_id;form.hidden=true;byId("login-password-form").hidden=false;byId("global-message").textContent="UID accepted. Enter your username and password.";}
+    catch(_){ }
+    finally{form.elements.uid.value="";}
+  });
+  byId("login-password-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/login/password",{challenge_id:loginChallenge,username:form.elements.username.value,password:form.elements.password.value});
+      loginChallenge=result.challenge_id;loginPhone=result.phone;form.hidden=true;byId("login-totp-form").hidden=false;byId("global-message").textContent="Enter your authenticator code.";}
+    catch(error){if(error.code==="uid_required"){loginChallenge="";form.hidden=true;byId("login-uid-form").hidden=false;}}
+    finally{form.elements.password.value="";}
+  });
+  byId("login-totp-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/login/totp",{challenge_id:loginChallenge,code:form.elements.code.value});
+      loginPhone=result.phone;byId("login-phone").textContent=loginPhone;form.hidden=true;byId("login-voice-form").hidden=false;byId("global-message").textContent="Voice code sent.";}
+    catch(error){if(error.code==="voice_unavailable"||error.code==="voice_rate_limited"){
+      byId("login-phone").textContent=loginPhone;form.hidden=true;byId("login-voice-form").hidden=false;
+    }}
+    finally{form.elements.code.value="";}
+  });
+  byId("login-call-again").addEventListener("click",async()=>{
+    try{const result=await sendAuth("/api/auth/login/resend-voice",{challenge_id:loginChallenge});
+      loginPhone=result.phone;byId("login-phone").textContent=loginPhone;byId("global-message").textContent="Voice code sent.";}
+    catch(_){ }
+  });
+  byId("login-voice-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{await sendAuth("/api/auth/login/voice",{challenge_id:loginChallenge,code:form.elements.code.value});location.assign("/");}
+    catch(_){ }
+    finally{form.elements.code.value="";}
+  });
+  byId("phone-recovery-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    if(form.elements.new_password.value!==form.elements.confirm_password.value){showError(new Error("The new passwords do not match."));return;}
+    try{const result=await sendAuth("/api/auth/recovery/phone/start",{
+      username:form.elements.username.value,
+      recovery_code_one:form.elements.recovery_code_one.value,
+      recovery_code_two:form.elements.recovery_code_two.value,
+      new_phone:form.elements.new_phone.value,
+      new_password:form.elements.new_password.value});
+      phoneRecoveryChallenge=result.challenge_id;byId("recovery-phone").textContent=result.phone;
+      form.hidden=true;byId("phone-recovery-voice-form").hidden=false;
+      byId("global-message").textContent="Recovery call started. The recovery codes are now consumed.";}
+    catch(_){ }
+    finally{form.elements.recovery_code_one.value="";form.elements.recovery_code_two.value="";
+      form.elements.new_password.value="";form.elements.confirm_password.value="";}
+  });
+  byId("phone-recovery-voice-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/recovery/phone/verify",{
+      challenge_id:phoneRecoveryChallenge,code:form.elements.code.value});
+      form.hidden=true;byId("recovery-totp-secret").textContent=result.secret;
+      byId("recovery-totp-uri").textContent=result.otpauth_uri;
+      if(result.qr_svg){byId("recovery-qr").src=result.qr_svg;byId("recovery-qr").hidden=false;}
+      else{byId("recovery-qr").removeAttribute("src");byId("recovery-qr").hidden=true;}
+      byId("phone-recovery-totp-stage").hidden=false;
+      byId("global-message").textContent="Phone verified. Enroll and verify your replacement authenticator.";}
+    catch(_){ }
+    finally{form.elements.code.value="";}
+  });
+  byId("phone-recovery-totp-form").addEventListener("submit",async event=>{
+    event.preventDefault();const form=event.currentTarget;
+    try{const result=await sendAuth("/api/auth/recovery/phone/complete",{
+      challenge_id:phoneRecoveryChallenge,code:form.elements.code.value});
+      byId("phone-recovery-totp-stage").hidden=true;
+      byId("phone-recovery-codes").textContent=result.recovery_codes.join("\\n");
+      byId("phone-recovery-codes-stage").hidden=false;
+      byId("global-message").textContent=result.message;}
+    catch(_){ }
+    finally{form.elements.code.value="";}
+  });
+  byId("phone-recovery-continue").addEventListener("click",()=>{
+    byId("phone-recovery-codes").textContent="";location.assign("/");
+  });
+</script>
+</body></html>""".encode("utf-8")
+
+
 class _DashboardHandler(BaseHTTPRequestHandler):
-    def _send_body(self, status, body, content_type):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def _accept_route(self, path):
+        site = jarvis_ingress.browser_site(
+            self.headers, self.client_address[0], self.server.role, self.server.origins,
+            require_origin=self.command == "POST", native_tls=self.server.native_tls)
+        if site is None:
+            self._json_response(403, {"error": "Unrecognized host or origin."})
+            return False
+        self.site, self.origin = site
+        if not jarvis_ingress.permits(self.site, self.command, path):
+            self._json_response(404, {"error": "Not found."})
+            return False
+        return True
+
+    def _send_body(self, status, body, content_type, headers=(), csp_nonce=None):
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            page_policy = (
+                f"style-src 'nonce-{csp_nonce}'; script-src 'nonce-{csp_nonce}'; " if csp_nonce
+                else "script-src 'none'; ")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; " + page_policy
+                + "connect-src 'self'; img-src 'self' data:; "
+                "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            )
+            for name, value in headers:
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -1716,17 +2225,136 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             print(f"[dashboard] Response write failed: {type(exc).__name__}: {exc}")
 
-    def _json_response(self, status, payload):
+    def _json_response(self, status, payload, headers=()):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_body(status, body, "application/json; charset=utf-8")
+        self._send_body(status, body, "application/json; charset=utf-8", headers)
+
+    def _session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        session = cookie.get(self._cookie_name())
+        if not session:
+            return None
+        token, _, tag = session.value.partition(".")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token) or not re.fullmatch(r"[a-f0-9]{64}", tag):
+            return None
+        return token if hmac.compare_digest(tag, self._cookie_tag(token)) else None
+
+    def _is_authenticated(self):
+        token = self._session_token()
+        return bool(_auth_manager and token and _auth_manager.is_authenticated(token))
+
+    def _cookie_name(self):
+        return "jarvis_session" if self.site == "local" else "__Host-jarvis_session"
+
+    def _cookie_tag(self, token):
+        return hmac.new(_cookie_key, f"{self.origin}\n{token}".encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _session_cookie(self, token):
+        secure = "; Secure" if self.site != "local" or self.origin == URL.rstrip("/") else ""
+        value = f"{token}.{self._cookie_tag(token)}" if token else ""
+        return ("Set-Cookie", f"{self._cookie_name()}={value}; HttpOnly; SameSite=Strict; "
+                f"Path=/; Max-Age={28800 if token else 0}{secure}")
+
+    def _clear_session_cookie(self):
+        return self._session_cookie(None)
+
+    def _motion_stream(self):
+        if not _camera_slots.acquire(blocking=False):
+            self._json_response(503, {"error": "All camera connections are in use."})
+            return
+        upstream = HTTPConnection("127.0.0.1", 8081, timeout=5)
+        started = False
+        stream = None
+        try:
+            upstream.request("GET", "/0/stream")
+            stream = upstream.getresponse()
+            media = stream.getheader("Content-Type", "")
+            if stream.status != 200 or not re.fullmatch(
+                    r'multipart/x-mixed-replace;[ \t]*boundary=(?:"[\w.-]{1,70}"|[\w.-]{1,70})', media, re.I | re.ASCII):
+                self._json_response(502, {"error": "Motion stream unavailable."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", media)
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            started = True
+            self.end_headers()
+            while self._is_authenticated():
+                chunk = stream.read1(64 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (OSError, HTTPException):
+            if not started:
+                self._json_response(502, {"error": "Motion stream unavailable."})
+        finally:
+            if stream is not None:
+                stream.close()
+            upstream.close()
+            _camera_slots.release()
+
+    @staticmethod
+    def _qr_data_uri(otpauth_uri):
+        try:
+            import qrcode
+            from qrcode.image.svg import SvgPathImage
+            qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
+                               box_size=5, border=4)
+            qr.add_data(otpauth_uri)
+            qr.make(fit=True)
+            image = qr.make_image(image_factory=SvgPathImage)
+            content = io.BytesIO()
+            image.save(content)
+            return "data:image/svg+xml;base64," + base64.b64encode(content.getvalue()).decode("ascii")
+        except Exception as exc:
+            print(f"[dashboard] Authenticator QR generation unavailable: {type(exc).__name__}.")
+            return None
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path == "/":
-            body = _PAGE
-            content_type = "text/html; charset=utf-8"
-        elif path == "/api/state":
+        if not self._accept_route(path):
+            return
+        if path == "/api/auth/status":
+            if not _auth_manager:
+                self._json_response(503, {"error": "Dashboard authentication is unavailable."})
+            else:
+                self._json_response(200, _auth_manager.public_status())
+            return
+        if path in {"/", "/login"}:
+            page = _PAGE if self._is_authenticated() else _AUTH_PAGE
+            nonce = secrets.token_urlsafe(24)
+            page = page.replace(b"__CSP_NONCE__", nonce.encode("ascii"))
+            page = page.replace(b"__SITE__", self.site.encode("ascii"))
+            for role in jarvis_ingress.PORTS:
+                marker = f"__{role.upper()}_ORIGIN__".encode("ascii")
+                page = page.replace(marker, self.server.origins.get(role, "").encode("ascii"))
+            self._send_body(
+                200, page, "text/html; charset=utf-8", csp_nonce=nonce)
+            return
+        if not self._is_authenticated():
+            self._json_response(401, {"error": "Sign in to use the JARVIS dashboard."})
+            return
+        if path == "/motion/":
+            self._motion_stream()
+            return
+        if path == "/api/auth/account":
+            try:
+                self._json_response(200, _auth_manager.account_status())
+            except AuthenticationError as exc:
+                self._json_response(exc.status, {"error": str(exc)})
+            return
+        if path == "/api/state":
             state = snapshot()
+            if self.site == "dashboard":
+                state = {key: state[key] for key in (
+                    "status", "activity", "model", "mode", "tools", "events", "messages",
+                    "voice_call", "telegram") if key in state}
             state["performance"] = performance_snapshot()
             body = json.dumps(state, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"
@@ -1738,19 +2366,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             content_type = "application/json; charset=utf-8"
         elif path == "/api/debug":
             try:
-                client = ipaddress.ip_address(self.client_address[0])
-                local_hosts = {f"{host}:{PORT}" for host in (HOST, "127.0.0.1", "[::1]")}
-                request_host = self.headers.get("Host", "").casefold()
-                origin = self.headers.get("Origin")
-                if (not client.is_loopback or request_host not in local_hosts
-                        or (origin and origin.casefold() not in {
-                            f"http://{host}" for host in local_hosts})):
-                    self._json_response(403, {"error": "Local dashboard requests only."})
-                    return
                 if not _debug_snapshot_handler:
                     self._json_response(503, {"error": "Debug diagnostics are unavailable."})
                     return
-                self._json_response(200, _debug_snapshot_handler())
+                self._json_response(200, _debug_snapshot_handler() if self.site == "local"
+                                    else _debug_snapshot_handler(include_private=False))
             except Exception as exc:
                 print(f"[dashboard] Debug snapshot failed: {type(exc).__name__}: {exc}")
                 self._json_response(500, {"error": "Debug diagnostics could not be collected."})
@@ -1763,26 +2383,126 @@ class _DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            client = ipaddress.ip_address(self.client_address[0])
-            local_hosts = {f"{host}:{PORT}" for host in
-                           (HOST, "127.0.0.1", "[::1]")}
-            request_host = self.headers.get("Host", "").casefold()
-            if not client.is_loopback or request_host not in local_hosts:
-                self._json_response(403, {"error": "Local dashboard requests only."})
+            path = self.path.split("?", 1)[0]
+            if not self._accept_route(path):
                 return
-            origin = self.headers.get("Origin")
-            if origin and origin.casefold() not in {
-                    f"http://{host}" for host in local_hosts}:
-                self._json_response(403, {"error": "Cross-origin dashboard requests are blocked."})
+            content_types = self.headers.get_all("Content-Type", [])
+            if (len(content_types) != 1
+                    or self.headers.get_content_type() != "application/json"):
+                self._json_response(415, {"error": "Send a JSON request."})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 1 or length > 8192:
+            length = _validated_content_length(
+                self.headers, MAX_JSON_BODY_BYTES)
+            if length is None:
                 self._json_response(400, {"error": "Invalid request size."})
                 return
-            payload = json.loads(self.rfile.read(length))
+            payload = json.loads(
+                self.rfile.read(length).decode("utf-8"),
+                object_pairs_hook=_json_object_no_duplicates,
+            )
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object.")
-            path = self.path.split("?", 1)[0]
+            if path.startswith("/api/auth/"):
+                if not _auth_manager:
+                    self._json_response(503, {"error": "Dashboard authentication is unavailable."})
+                    return
+                result = None
+                headers = ()
+                protected_auth_paths = {
+                    "/api/auth/security/start",
+                    "/api/auth/security/current-voice",
+                    "/api/auth/security/password/complete",
+                    "/api/auth/security/authenticator/complete",
+                    "/api/auth/security/phone/start",
+                    "/api/auth/security/phone/complete",
+                }
+                if path in protected_auth_paths and not self._is_authenticated():
+                    self._json_response(401, {"error": "Sign in to change account security."})
+                    return
+                if path == "/api/auth/setup/start":
+                    result = _auth_manager.begin_setup(
+                        payload.get("bootstrap_token"), payload.get("username"),
+                        payload.get("password"))
+                elif path == "/api/auth/setup/verify-voice":
+                    result = _auth_manager.verify_setup_voice(
+                        payload.get("challenge_id"), payload.get("code"))
+                    result["qr_svg"] = self._qr_data_uri(result["otpauth_uri"])
+                elif path == "/api/auth/setup/verify-totp":
+                    result = _auth_manager.verify_setup_totp(
+                        payload.get("challenge_id"), payload.get("code"))
+                elif path == "/api/auth/login/uid":
+                    result = _auth_manager.begin_login_uid(payload.get("uid"))
+                elif path == "/api/auth/login/password":
+                    result = _auth_manager.begin_login(
+                        payload.get("username"), payload.get("password"),
+                        payload.get("challenge_id"))
+                elif path == "/api/auth/login/totp":
+                    result = _auth_manager.verify_login_totp(
+                        payload.get("challenge_id"), payload.get("code"))
+                elif path == "/api/auth/login/resend-voice":
+                    result = _auth_manager.send_login_voice_code(
+                        payload.get("challenge_id"))
+                elif path == "/api/auth/login/voice":
+                    result = _auth_manager.verify_login_voice(
+                        payload.get("challenge_id"), payload.get("code"))
+                elif path == "/api/auth/security/start":
+                    result = _auth_manager.begin_account_change(
+                        self._session_token(), payload.get("change_type"),
+                        payload.get("password"), payload.get("factor_code"))
+                elif path == "/api/auth/security/current-voice":
+                    result = _auth_manager.verify_account_change_voice(
+                        self._session_token(), payload.get("challenge_id"),
+                        payload.get("code"))
+                    if result.get("next") == "authenticator":
+                        result["qr_svg"] = self._qr_data_uri(result["otpauth_uri"])
+                elif path == "/api/auth/security/password/complete":
+                    result = _auth_manager.complete_password_change(
+                        self._session_token(), payload.get("challenge_id"),
+                        payload.get("new_password"))
+                elif path == "/api/auth/security/authenticator/complete":
+                    result = _auth_manager.complete_authenticator_change(
+                        self._session_token(), payload.get("challenge_id"),
+                        payload.get("code"))
+                elif path == "/api/auth/security/phone/start":
+                    result = _auth_manager.begin_phone_rebind(
+                        self._session_token(), payload.get("challenge_id"),
+                        payload.get("new_phone"))
+                elif path == "/api/auth/security/phone/complete":
+                    result = _auth_manager.complete_phone_rebind(
+                        self._session_token(), payload.get("challenge_id"),
+                        payload.get("code"))
+                elif path == "/api/auth/recovery/phone/start":
+                    result = _auth_manager.begin_phone_recovery(
+                        payload.get("username"),
+                        payload.get("recovery_code_one"),
+                        payload.get("recovery_code_two"),
+                        payload.get("new_phone"), payload.get("new_password"))
+                elif path == "/api/auth/recovery/phone/verify":
+                    result = _auth_manager.verify_phone_recovery(
+                        payload.get("challenge_id"), payload.get("code"))
+                    if result.get("next") == "authenticator":
+                        result["qr_svg"] = self._qr_data_uri(result["otpauth_uri"])
+                elif path == "/api/auth/recovery/phone/complete":
+                    result = _auth_manager.complete_phone_recovery(
+                        payload.get("challenge_id"), payload.get("code"))
+                elif path == "/api/auth/logout":
+                    if not self._is_authenticated():
+                        self._json_response(401, {"error": "Sign in to use the JARVIS dashboard."})
+                        return
+                    _auth_manager.logout(self._session_token())
+                    headers = (self._clear_session_cookie(),)
+                    result = {"message": "Signed out."}
+                else:
+                    self._json_response(404, {"error": "Authentication endpoint not found."})
+                    return
+                session_token = result.pop("session_token", None)
+                if session_token:
+                    headers = (self._session_cookie(session_token),)
+                self._json_response(200, result, headers)
+                return
+            if not self._is_authenticated():
+                self._json_response(401, {"error": "Sign in to use the JARVIS dashboard."})
+                return
             if path == "/api/settings" and _settings_handler:
                 updated = _settings_handler(payload)
                 self._json_response(200, {
@@ -1832,6 +2552,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 })
             else:
                 self._json_response(404, {"error": "Control endpoint unavailable."})
+        except AuthenticationError as exc:
+            payload = {"error": str(exc)}
+            if exc.code:
+                payload["code"] = exc.code
+            self._json_response(exc.status, payload)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             self._json_response(400, {"error": str(exc)})
         except RuntimeError as exc:
@@ -1853,24 +2578,103 @@ class _DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, address, handler, role="dashboard", origins=None, tls_context=None):
+        self.role = role
+        self.origins = origins or {}
+        self.tls_context = tls_context
+        self._connection_slots = threading.BoundedSemaphore(
+            MAX_DASHBOARD_CONNECTIONS)
+        super().__init__(address, handler)
+
+    @property
+    def native_tls(self):
+        return self.tls_context is not None
+
+    def server_bind(self):
+        # HTTPServer.server_bind() reverse-resolves the bind address, which can
+        # stall startup when listening on a LAN address.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            if not self.native_tls:
+                # A TLS client cannot read a plaintext reply, so it is only disconnected.
+                try:
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            if self.tls_context is not None:
+                # Handshake in the worker thread so a stalled client cannot block accept().
+                try:
+                    request.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
+                    request = self.tls_context.wrap_socket(request, server_side=True)
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def shutdown_request(self, request):
+        if isinstance(request, ssl.SSLSocket):
+            try:
+                request.settimeout(TLS_CLOSE_TIMEOUT_SECONDS)
+                request.unwrap()
+            except (OSError, ValueError):
+                pass
+        super().shutdown_request(request)
+
 
 def start_dashboard(open_browser=True):
-    """Start a local-only dashboard server and optionally open its browser UI."""
-    global _server
-    if _server is None:
-        try:
-            server = _DashboardServer((HOST, PORT), _DashboardHandler)
-        except OSError as exc:
-            raise RuntimeError(f"Could not start dashboard at {URL}: {exc}") from exc
-        thread = threading.Thread(target=_serve_dashboard, args=(server,),
-                                  name="jarvis-dashboard", daemon=True)
-        _server = server
-        try:
-            thread.start()
-        except Exception as exc:
-            _server = None
-            server.server_close()
-            raise RuntimeError(f"Could not start dashboard server: {type(exc).__name__}: {exc}") from exc
+    """Bind the loopback dashboard, each tunnel listener, and the optional native HTTPS listener."""
+    with _server_lock:
+        if not _servers:
+            pending = []
+            secure = None
+            try:
+                origins = jarvis_ingress.load_origins()
+                secure = jarvis_tls.load_config()
+                if secure and secure["origin"] in origins.values():
+                    raise ValueError(
+                        "The HTTPS sign-in origin in dashboard-tls.json must differ from every "
+                        "origin in dashboard-origins.json.")
+                tls_context = jarvis_tls.build_context(secure) if secure else None
+                for role, port in jarvis_ingress.PORTS.items():
+                    if role == "dashboard" or role in origins:
+                        pending.append(_DashboardServer(("127.0.0.1", port), _DashboardHandler, role, origins))
+                if secure:
+                    pending.append(_DashboardServer(
+                        (secure["bind"], secure["port"]), _DashboardHandler, "dashboard",
+                        {**origins, "dashboard": secure["origin"]}, tls_context))
+                for server in pending:
+                    threading.Thread(target=_serve_dashboard, args=(server,),
+                                     name="jarvis-" + server.role + ("-tls" if server.native_tls else ""),
+                                     daemon=True).start()
+                    _servers.append(server)
+            except (OSError, ValueError, RuntimeError) as exc:
+                for server in _servers:
+                    server.shutdown()
+                for server in pending:
+                    server.server_close()
+                _servers.clear()
+                raise RuntimeError(f"Could not start the dashboard listeners: {exc}") from exc
+            if secure:
+                for warning in jarvis_tls.startup_warnings(secure):
+                    print(f"[dashboard] Warning: {warning}")
+                print(f"[dashboard] HTTPS sign-in: {secure['origin']}/")
     if open_browser:
         opened = False
         for name in ("firefox", "chromium", "chromium-browser", "google-chrome", "brave-browser"):
@@ -1897,7 +2701,6 @@ def start_dashboard(open_browser=True):
 
 
 def _serve_dashboard(server):
-    global _server
     try:
         server.serve_forever()
     except Exception as exc:
@@ -1907,8 +2710,14 @@ def _serve_dashboard(server):
             server.server_close()
         except OSError as exc:
             print(f"[dashboard] Server cleanup failed: {type(exc).__name__}: {exc}")
-        if _server is server:
-            _server = None
+
+
+def stop_dashboard():
+    with _server_lock:
+        for server in _servers:
+            server.shutdown()
+            server.server_close()
+        _servers.clear()
 
 
 def configure_controls(settings_handler=None, face_service=None, twilio_service=None):
@@ -1917,6 +2726,12 @@ def configure_controls(settings_handler=None, face_service=None, twilio_service=
     _settings_handler = settings_handler
     _face_service = face_service
     _twilio_service = twilio_service
+
+
+def configure_authentication(auth_manager):
+    """Install the vault-backed dashboard authentication manager."""
+    global _auth_manager
+    _auth_manager = auth_manager
 
 
 def configure_telegram_controls(settings_handler=None):

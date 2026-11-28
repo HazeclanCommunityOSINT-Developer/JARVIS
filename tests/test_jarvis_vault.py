@@ -11,6 +11,7 @@ class ConversationVaultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "vault")
             vault = ConversationVault(path)
+            vault.initialize("test vault passphrase")
             item = vault.record("User", "test", "hello", b"\x00\x00" * 160, 16000)
             self.assertTrue(item["has_audio"])
             self.assertEqual(vault.recent(1)[0]["text"], "hello")
@@ -28,6 +29,7 @@ class ConversationVaultTests(unittest.TestCase):
     def test_transcript_only_record_does_not_create_audio(self):
         with tempfile.TemporaryDirectory() as root:
             vault = ConversationVault(root)
+            vault.initialize("test vault passphrase")
             item = vault.record("JARVIS", "twilio", "audio unavailable")
             self.assertFalse(item["has_audio"])
             self.assertEqual(vault.stats()["wav_count"], 0)
@@ -35,6 +37,7 @@ class ConversationVaultTests(unittest.TestCase):
     def test_rejects_malformed_pcm(self):
         with tempfile.TemporaryDirectory() as root:
             vault = ConversationVault(root)
+            vault.initialize("test vault passphrase")
             with self.assertRaises(ValueError):
                 vault.record("User", "test", "invalid", b"\x00", 16000)
 

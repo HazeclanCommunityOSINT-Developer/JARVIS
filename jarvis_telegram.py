@@ -46,6 +46,8 @@ def _validated_config(config):
         if parsed_id <= 0:
             raise ValueError("Allowed Telegram user IDs must be positive numbers.")
         parsed_users.append(parsed_id)
+    if enabled and not parsed_users:
+        raise ValueError("Add at least one allowed Telegram user ID before enabling Telegram.")
     return {
         "enabled": enabled,
         "bot_token": token,
@@ -127,6 +129,8 @@ class TelegramBotDaemon:
             raise ValueError("Telegram bot token is missing or malformed.")
         self._token = token
         self._allowed_users = set(allowed_user_ids)
+        if not self._allowed_users:
+            raise ValueError("Telegram requires at least one allowed user ID.")
         self._on_message = on_message
         self._on_voice = on_voice
         self._on_owner_reply = on_owner_reply
@@ -318,6 +322,9 @@ class TelegramBotDaemon:
         chat_id = chat.get("id")
         if not isinstance(user_id, int) or not isinstance(chat_id, int):
             return
+        # Fail closed: only explicitly allowed users receive any response, including /id.
+        if user_id not in self._allowed_users:
+            return
         if isinstance(text, str):
             self._add_event("Received a private message.")
             command = text.strip().lower().split("@", 1)[0]
@@ -325,11 +332,6 @@ class TelegramBotDaemon:
                 self._send_message(chat_id, f"Your Telegram user ID is {user_id}.")
                 self._add_event("Sent the /id response.")
                 return
-        # An empty allowlist means any private Telegram user may use the bot.
-        # A populated list restricts access to the listed numeric user IDs.
-        if self._allowed_users and user_id not in self._allowed_users:
-            return
-
         if isinstance(text, str):
             normalized = text.strip()
             answer_match = re.fullmatch(
