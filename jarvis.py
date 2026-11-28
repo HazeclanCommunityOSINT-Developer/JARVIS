@@ -43,7 +43,7 @@ from jarvis_telegram import (
     TelegramBotDaemon, save_telegram_settings, telegram_settings,
 )
 from jarvis_twilio import TwilioBridge
-from JARVIS_CLI_AUTHENTICATION.jarvis_keepass import KeePassXCSecretStore
+from JARVIS_CLI_AUTHENTICATION.jarvis_keepass import KeePassXCSecretStore, load_enrollment
 from jarvis_vault import ConversationVault, VaultUnlockError
 
 # ---------- CONFIG ----------
@@ -1212,7 +1212,7 @@ JARVIS_VAULT = ConversationVault()
 JARVIS_CREDENTIALS = None
 DEBUG_TERMINAL = BrowserTerminal()
 atexit.register(DEBUG_TERMINAL.close_active)
-atexit.register(JARVIS_VAULT.lock)
+atexit.register(lambda: JARVIS_VAULT.lock())
 
 
 class ShutdownRequested(Exception):
@@ -2512,9 +2512,22 @@ def main():
 
 def unlock_vault_at_startup():
     """Initialize or unlock encrypted vault data before starting any services."""
-    global JARVIS_CREDENTIALS
+    global JARVIS_CREDENTIALS, JARVIS_VAULT
     if not sys.stdin.isatty():
         raise RuntimeError("Unlock the encrypted vault from an interactive terminal.")
+
+    enrollment = load_enrollment()
+    database_path = os.environ.get(
+        "JARVIS_AUTH_KEEPASSXC_DATABASE", enrollment.get("database", DEFAULT_AUTH_KEEPASS_DATABASE)).strip()
+    entry_uuid = os.environ.get("JARVIS_AUTH_KEEPASSXC_ENTRY_UUID")
+    if not entry_uuid and os.path.abspath(os.path.expanduser(database_path)) == enrollment.get("database"):
+        entry_uuid = enrollment["entry_uuid"]
+    if not database_path or not entry_uuid:
+        raise RuntimeError("Configure the KeePassXC database and entry UUID before unlocking the archive.")
+    collection_label = os.environ.get("JARVIS_AUTH_KEEPASSXC_COLLECTION")
+    if enrollment:
+        JARVIS_VAULT = ConversationVault(enrollment["archive"])
+    print(f"[vault] Selected JARVIS archive: {JARVIS_VAULT.path}")
 
     def secure_prompt(label):
         try:
@@ -2531,10 +2544,10 @@ def unlock_vault_at_startup():
                 JARVIS_VAULT.unlock(secure_prompt("JARVIS archive passphrase (Ctrl+C to quit): "))
                 break
             except VaultUnlockError as exc:
-                print(f"[vault] {exc} Use the passphrase chosen at first JARVIS startup.")
+                print(f"[vault] {exc} Enter the passphrase used to encrypt this JARVIS archive. KeePassXC credentials are checked separately.")
         print("[vault] Encrypted archive unlocked.")
     else:
-        print("[vault] First startup: choose a passphrase of at least 12 characters.")
+        print("[vault] New JARVIS archive: create a passphrase of at least 12 characters and save it for future starts.")
         passphrase = secure_prompt("Create vault passphrase: ")
         confirmation = secure_prompt("Confirm vault passphrase: ")
         if passphrase != confirmation:
@@ -2544,15 +2557,9 @@ def unlock_vault_at_startup():
         confirmation = None
         print("[vault] Encrypted archive initialized.")
 
-    database_path = os.environ.get(
-        "JARVIS_AUTH_KEEPASSXC_DATABASE", DEFAULT_AUTH_KEEPASS_DATABASE).strip()
-    if not database_path:
-        raise RuntimeError(
-            "Set JARVIS_AUTH_KEEPASSXC_DATABASE to the KeePassXC KDBX path.")
-    collection_label = os.environ.get("JARVIS_AUTH_KEEPASSXC_COLLECTION")
     auth_store = KeePassXCSecretStore.open_at_startup(
         database_path, collection_label,
-        entry_uuid=os.environ.get("JARVIS_AUTH_KEEPASSXC_ENTRY_UUID"))
+        entry_uuid=entry_uuid)
     auth_store.import_legacy_account(JARVIS_VAULT)
     auth_store.read_credentials()
     JARVIS_CREDENTIALS = auth_store

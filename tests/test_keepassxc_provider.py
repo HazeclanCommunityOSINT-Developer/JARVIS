@@ -1,12 +1,14 @@
 import json
 from types import SimpleNamespace
 import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from jeepney import HeaderFields
 from JARVIS_CLI_AUTHENTICATION.jarvis_auth import AuthenticationError, AuthenticationManager
-from JARVIS_CLI_AUTHENTICATION.jarvis_keepass import KeePassXCSecretStore, SECRET_SERVICE
+from JARVIS_CLI_AUTHENTICATION.jarvis_keepass import KeePassXCSecretStore, SECRET_SERVICE, load_enrollment
 
 
 class KeePassXCProviderTests(unittest.TestCase):
@@ -26,6 +28,22 @@ class KeePassXCProviderTests(unittest.TestCase):
             "MainPID": (("u", 321),),
             "ExecStart": (("a(sasbttttuii)", [("/usr/bin/keepassxc",)]),),
         }[prop]
+
+    def test_persistent_enrollment_requires_private_file_and_absolute_paths(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "enrollment.json"
+            self.assertEqual(load_enrollment(path), {})
+            data = {"database": "/example.kdbx", "entry_uuid": "a" * 32, "archive": "/archive"}
+            path.write_text(json.dumps(data))
+            path.chmod(0o600)
+            self.assertEqual(load_enrollment(path), data)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                load_enrollment(path)
+            path.chmod(0o600)
+            path.write_text(json.dumps(dict(data, archive="relative")))
+            with self.assertRaises(ValueError):
+                load_enrollment(path)
 
     def protected_provider(self):
         with patch("jeepney.io.blocking.Proxy", side_effect=[self.bus, self.systemd]), \

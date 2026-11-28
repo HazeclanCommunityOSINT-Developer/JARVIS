@@ -21,6 +21,31 @@ KDBX_SIGNATURES = {
 SECRET_SERVICE = "org.freedesktop.secrets"
 
 
+def load_enrollment(path=None):
+    """Load the owner's database pin and archive selection for all launch methods."""
+    if path is None:
+        path = os.path.expanduser("~/.config/jarvis/enrollment.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 4096):
+            raise ValueError("Use an owner-only enrollment.json of at most 4096 bytes.")
+        data = json.loads(file.read(4097))
+    if not isinstance(data, dict) or set(data) != {"database", "entry_uuid", "archive"}:
+        raise ValueError("enrollment.json needs database, entry_uuid and archive.")
+    for name in ("database", "archive"):
+        if not isinstance(data[name], str) or not os.path.isabs(data[name]) or "\0" in data[name]:
+            raise ValueError(f"The enrollment {name} must be an absolute path.")
+    if not isinstance(data["entry_uuid"], str):
+        raise ValueError("The enrollment entry_uuid must be a UUID.")
+    data["entry_uuid"] = uuid.UUID(data["entry_uuid"]).hex
+    return data
+
+
 class _ProviderConnection:
     """Keep SecretStorage requests and consent prompts on one verified D-Bus owner."""
 

@@ -384,6 +384,11 @@ Enroll the auth entry once, including when upgrading an existing installation.
 2. Copy that entry’s UUID from the entry’s **Properties** tab. Set
    `JARVIS_AUTH_KEEPASSXC_ENTRY_UUID` to the UUID in the environment that
    launches JARVIS.
+   For a persistent per-user selection, an owner-only
+   `~/.config/jarvis/enrollment.json` (mode `0600`) can hold `database` (absolute
+   KDBX path), `entry_uuid`, and `archive` (absolute JARVIS vault directory).
+   The launcher and direct starts read this file. Selecting an empty archive
+   starts a separate archive with its own passphrase and dashboard MFA state.
 3. In the same group, create an entry named **JARVIS Database Directory**. Set
    its password to the literal placeholder `{DB_DIR}` and save the database.
    KeePassXC expands the placeholder to the open file’s directory. JARVIS checks
